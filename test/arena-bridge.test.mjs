@@ -1352,3 +1352,55 @@ test("31. 429 responses surface arena.ai's Retry-After wait time", async () => {
     srv.close()
   }
 })
+
+test("32. Cookie sessions refresh during the 5-minute lead while still valid, and persist expires", async () => {
+  const soon = makeFakeSessionToken({ expires_at: Math.floor(Date.now() / 1000) + 240 })
+  const fresh = makeFakeSessionToken({ expires_at: 4102444800, refresh_token: "rt_new_12345" })
+  const freshPairs = formatArenaAuthCookiePairs(fresh)
+  const persisted = []
+  const seenCookies = []
+  let meCalls = 0
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/api/me")) {
+      meCalls++
+      const headers = new Headers({ "content-type": "application/json" })
+      for (const [k, v] of freshPairs) headers.append("set-cookie", `${k}=${v}; Path=/; Secure; HttpOnly`)
+      return new Response(JSON.stringify({ user: { email: "test@example.com" } }), { status: 200, headers })
+    }
+    if (u.includes("/model-catalog")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    if (u.includes("/stream/")) {
+      seenCookies.push(String(init.headers?.Cookie || init.headers?.cookie || ""))
+      return new Response('a0:"renewed ok"\nad:{"finishReason":"stop"}\n', {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const hooks = createArenaProviderHooks(
+    { client: { auth: { set: async (arg) => persisted.push(arg) } } },
+    { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${soon}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 200)
+  assert.equal(meCalls, 1)
+  assert.ok(!seenCookies[0].includes(soon), "must not send the soon-to-expire token")
+  assert.ok(seenCookies[0].includes(fresh), "must send the renewed token")
+  assert.equal(persisted.length, 1)
+  assert.equal(persisted[0].body.type, "api")
+  assert.ok(persisted[0].body.expires > Date.now(), "persisted API auth must expose expires for scheduled refresh")
+})

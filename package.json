@@ -1,6 +1,6 @@
 {
   "name": "arena-ai-bridge",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Magpie / OpenCode Provider 插件：通过内置后台 Chromium 传输层直连 arena.ai Evaluation API（支持浏览器一键登录、邮箱密码/Cookie 登录、全量模型目录、Battle-Free UUIDv7、流式工具调用桥接与独立 OpenAI/Anthropic 网关）",
   "type": "module",
   "main": "./index.mjs",

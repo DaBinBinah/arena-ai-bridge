@@ -170,6 +170,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
               ...(cred.password ? { password: cred.password } : {}),
               extraCookies: refreshed.extraCookies || cred.extraCookies || {},
             }),
+            expires: refreshed.expiresAt,
           },
         })
       }
@@ -220,6 +221,58 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     return task
   }
 
+  const refreshTimers = new Map()
+
+  function authFromRefreshedCredential(cred, refreshed) {
+    if (cred.authType === "oauth") {
+      return {
+        type: "oauth",
+        access: refreshed.token,
+        refresh: cred.rawRefresh || refreshed.token,
+        expires: refreshed.expiresAt,
+        ...(refreshed.accountId ? { accountId: refreshed.accountId } : {}),
+      }
+    }
+    return {
+      type: "api",
+      key: JSON.stringify({
+        token: refreshed.token,
+        ...(cred.email ? { email: cred.email } : {}),
+        ...(cred.password ? { password: cred.password } : {}),
+        extraCookies: refreshed.extraCookies || cred.extraCookies || {},
+      }),
+      expires: refreshed.expiresAt,
+    }
+  }
+
+  function scheduleProactiveRefresh(auth) {
+    const cred = extractCredentialFromAuth(auth)
+    if (!cred) return
+    const expiresAt = Number(cred.expiresAt) || 0
+    if (!expiresAt || expiresAt <= Date.now()) return
+    const lockKey = `${cred.authType}:${cred.accountId || cred.email || cred.token.slice(0, 24)}`
+    const previous = refreshTimers.get(lockKey)
+    if (previous && previous.expiresAt === expiresAt) return
+    if (previous) {
+      clearTimeout(previous.timer)
+      refreshTimers.delete(lockKey)
+    }
+    const delayMs = Math.min(Math.max(0, expiresAt - REFRESH_LEAD_MS - Date.now()), 2_147_483_647)
+    const timer = setTimeout(async () => {
+      refreshTimers.delete(lockKey)
+      try {
+        const refreshed = await refreshCredential(cred, {})
+        if (refreshed?.token) {
+          scheduleProactiveRefresh(authFromRefreshedCredential(cred, refreshed))
+        }
+      } catch {
+        // Best-effort; the next request still surfaces a clear auth error.
+      }
+    }, delayMs)
+    timer.unref?.()
+    refreshTimers.set(lockKey, { timer, expiresAt })
+  }
+
   async function resolveTokenFromAuth(auth, { forceRefresh = false, signal } = {}) {
     const cred = extractCredentialFromAuth(auth)
     if (!cred) return null
@@ -237,10 +290,13 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     const activeExtra = cached?.extraCookies || cred.extraCookies
     const activeAccount = cached?.accountId || cred.accountId
 
+    // Refresh while the current cookie is still valid: arena.ai's server-side rotation
+    // (GET /api/me) no longer returns fresh chunks once the session has expired.
+    const refreshLeadMs = Math.max(EXPIRY_SKEW_MS, REFRESH_LEAD_MS)
     const needsRefresh =
       forceRefresh ||
       !activeToken ||
-      (activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires)
+      (activeExpires > 0 && Date.now() + refreshLeadMs >= activeExpires)
 
     if (needsRefresh) {
       const canRefresh = Boolean(
@@ -464,6 +520,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       async loader(getAuth) {
         const auth = await getAuth().catch(() => undefined)
         if (!auth) return {}
+        scheduleProactiveRefresh(auth)
 
         const resolveAuth = async ({ forceRefresh = false, signal } = {}) => {
           const latestAuth = (await getAuth().catch(() => undefined)) || auth

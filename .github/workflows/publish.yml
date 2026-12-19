@@ -1,0 +1,32 @@
+name: Publish to npm
+
+# Token-free publishing via npm Trusted Publishing (OIDC).
+# Configure once on npmjs.com: package -> Settings -> Trusted Publisher ->
+# GitHub Actions, owner DaBinBinah, repo arena-ai-bridge, workflow publish.yml.
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - run: npm test
+      - name: Publish (skip if this version is already on npm)
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "arena-ai-bridge@$VERSION" version >/dev/null 2>&1; then
+            echo "arena-ai-bridge@$VERSION is already published"; exit 0
+          fi
+          npm publish --access public --tag latest

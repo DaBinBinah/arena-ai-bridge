@@ -187,10 +187,29 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     }
 
     const task = (async () => {
-      // Cookie-only sessions renew the way the browser does: arena.ai's server refreshes
-      // the session and returns new chunks in Set-Cookie (no Supabase anon key needed).
       let refreshed = null
-      if (cred.authType === "api" && !(cred.email && cred.password)) {
+      const anonKey = getSupabaseAnonKey()
+      const session = decodeArenaAuthSessionToken(cred.token)
+
+      // Browser-equivalent path: exchange the refresh_token directly with Supabase.
+      // Unlike arena.ai's server-side Set-Cookie rotation, this still works after the
+      // access_token has expired, as long as the refresh_token itself is valid.
+      if (anonKey && session?.refresh_token) {
+        refreshed = await authClient
+          .refreshSession({
+            token: cred.token,
+            email: cred.email,
+            password: cred.password,
+            extraCookies: cred.extraCookies,
+            supabaseAnonKey: anonKey,
+            signal,
+          })
+          .catch(() => null)
+      }
+
+      // Fallback: arena.ai's Next.js server rotates the cookie when the access_token is
+      // still valid and returns fresh arena-auth-prod-v1 chunks in Set-Cookie.
+      if (!refreshed?.token && cred.authType === "api" && !(cred.email && cred.password)) {
         refreshed = await authClient
           .refreshViaArenaServer({
             token: cred.token,
@@ -205,7 +224,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           email: cred.email,
           password: cred.password,
           extraCookies: cred.extraCookies,
-          supabaseAnonKey: getSupabaseAnonKey(),
+          supabaseAnonKey: anonKey,
           signal,
         })
       }
@@ -320,7 +339,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       if (activeToken && activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires) {
         throw new Error(
           cred.authType === "api"
-            ? "Arena cookie session expired and could not be renewed (arena.ai server refresh failed). Paste a fresh arena-auth-prod-v1 cookie, or set ARENA_SUPABASE_ANON_KEY to enable refresh_token renewal."
+            ? "Arena cookie session expired and could not be renewed. Paste a fresh arena-auth-prod-v1 cookie, or set the plugin's Supabase Anon Key option (or ARENA_SUPABASE_ANON_KEY) to enable direct refresh_token renewal."
             : "Arena session expired and could not be refreshed. Sign in again via Browser Login or Email/Password.",
         )
       }
@@ -391,6 +410,13 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           default: false,
           label: "强制 Chromium 传输层",
           description: "开启后强制走内置后台 Chromium 传输；关闭时自动优先 Chromium、无浏览器时回落直连。",
+        },
+        {
+          key: "supabase_anon_key",
+          type: "string",
+          default: "",
+          label: "Supabase Anon Key（可选）",
+          description: "arena.ai 的公开 Supabase anon key。填写后即使 access_token 已过期，也能直接用 cookie 内的 refresh_token 向 Supabase 换取新会话（等同浏览器的续期逻辑）。也可通过 ARENA_SUPABASE_ANON_KEY 环境变量提供。",
         },
       ],
 

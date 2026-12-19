@@ -1404,3 +1404,55 @@ test("32. Cookie sessions refresh during the 5-minute lead while still valid, an
   assert.equal(persisted[0].body.type, "api")
   assert.ok(persisted[0].body.expires > Date.now(), "persisted API auth must expose expires for scheduled refresh")
 })
+
+test("33. Expired cookie uses direct refresh_token exchange when Supabase anon key is configured", async () => {
+  const expired = makeFakeSessionToken({ expires_at: 1000 })
+  const fresh = makeFakeSessionToken({ expires_at: 4102444800 })
+  let refreshCalls = 0
+  let serverCalls = 0
+  const authClient = {
+    async refreshSession(args) {
+      refreshCalls++
+      assert.equal(args.supabaseAnonKey, "public-anon-key")
+      assert.equal(args.token, expired)
+      return { token: fresh, expiresAt: 4102444800 * 1000, accountId: "acc-1" }
+    },
+    async refreshViaArenaServer() {
+      serverCalls++
+      return null
+    },
+  }
+  const fakeFetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/model-catalog") || u.includes("/models")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response('a0:"renewed"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const hooks = createArenaProviderHooks(
+    {
+      magpie: { option: (_provider, key) => (key === "supabase_anon_key" ? "public-anon-key" : undefined) },
+    },
+    { authClient, fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${expired}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 200)
+  const json = await resp.json()
+  assert.equal(json.choices[0].message.content, "renewed")
+  assert.equal(refreshCalls, 1)
+  assert.equal(serverCalls, 0)
+})

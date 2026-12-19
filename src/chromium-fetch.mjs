@@ -237,6 +237,64 @@ export function chromiumAvailable(options = {}) {
   return findChromiumBinary(options) !== null
 }
 
+function deHeadlessBrands(list) {
+  if (!Array.isArray(list)) return undefined
+  return list.map((b) => ({
+    brand: String(b?.brand || "").replace(/^HeadlessChrome$/, "Google Chrome"),
+    version: String(b?.version || ""),
+  }))
+}
+
+/**
+ * Turns what headless Chromium reports about itself (navigator.userAgent / userAgentData)
+ * into Network.setUserAgentOverride params that look like regular Chrome. Returns null
+ * when there is nothing headless to hide.
+ */
+function clientHintPlatform(userAgent) {
+  if (/Windows/.test(userAgent)) return "Windows"
+  if (/Mac OS X|Macintosh/.test(userAgent)) return "macOS"
+  if (/CrOS/.test(userAgent)) return "Chrome OS"
+  if (/Android/.test(userAgent)) return "Android"
+  if (/Linux/.test(userAgent)) return "Linux"
+  return ""
+}
+
+export function buildUserAgentOverride({ ua, hi, mobile, brands, platform } = {}) {
+  const userAgent = String(ua || "")
+  if (!userAgent) return null
+  const brandList = hi?.brands || brands
+  const headless =
+    userAgent.includes("HeadlessChrome") ||
+    (Array.isArray(brandList) && brandList.some((b) => /HeadlessChrome/.test(String(b?.brand))))
+  if (!headless) return null
+  const out = { userAgent: userAgent.replaceAll("HeadlessChrome", "Chrome") }
+  // userAgentData is unavailable on about:blank (not a secure context); synthesize the
+  // brands from the UA version so client hints aren't empty, which is itself a tell.
+  const major = (userAgent.match(/(?:Headless)?Chrome\/(\d+)/) || [])[1]
+  const fallbackBrands = major
+    ? [
+        { brand: "Google Chrome", version: major },
+        { brand: "Chromium", version: major },
+        { brand: "Not_A Brand", version: "24" },
+      ]
+    : null
+  const finalBrands = Array.isArray(brandList) && brandList.length ? deHeadlessBrands(brandList) : fallbackBrands
+  if (finalBrands) {
+    out.userAgentMetadata = {
+      brands: finalBrands,
+      ...(hi?.fullVersionList ? { fullVersionList: deHeadlessBrands(hi.fullVersionList) } : {}),
+      platform: String(hi?.platform || platform || clientHintPlatform(userAgent)),
+      platformVersion: String(hi?.platformVersion || ""),
+      architecture: String(hi?.architecture || ""),
+      model: String(hi?.model || ""),
+      mobile: !!mobile,
+      ...(hi?.bitness ? { bitness: String(hi.bitness) } : {}),
+      ...(typeof hi?.wow64 === "boolean" ? { wow64: hi.wow64 } : {}),
+    }
+  }
+  return out
+}
+
 export function filterFetchHeaders(headers) {
   const out = {}
   if (!headers) return out
@@ -498,6 +556,9 @@ export class ArenaChromiumTransport {
         await cdp.send("Network.enable")
         // Emulate focus without ever stealing the user's window focus
         await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {})
+        // Headless Chrome announces itself as "HeadlessChrome" in the UA and client hints,
+        // which Cloudflare answers with an endless challenge. Present as regular Chrome.
+        if (this.headless) await this._applyUserAgentOverride(cdp)
 
         // Bindings registered without a context name survive navigations.
         await cdp.send("Runtime.addBinding", { name: "__arenaBridgeStreamEmit" })
@@ -530,6 +591,28 @@ export class ArenaChromiumTransport {
     })
 
     return this.bootPromise
+  }
+
+  async _applyUserAgentOverride(cdp) {
+    try {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression: `(async () => {
+          const d = navigator.userAgentData
+          let hi = null
+          try {
+            hi = d ? await d.getHighEntropyValues(["platform", "platformVersion", "architecture", "model", "bitness", "fullVersionList", "wow64"]) : null
+          } catch {}
+          return { ua: navigator.userAgent, hi, mobile: !!(d && d.mobile), brands: d ? d.brands : null, platform: d ? d.platform : "" }
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      })
+      const override = buildUserAgentOverride(res?.result?.value || {})
+      if (!override) return
+      await cdp.send("Network.setUserAgentOverride", override)
+    } catch {
+      // Best effort: without it the page may hit a Cloudflare challenge, reported later.
+    }
   }
 
   /**

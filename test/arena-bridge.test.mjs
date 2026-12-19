@@ -18,6 +18,7 @@ import {
 import { createArenaClient } from "../src/arena-client.mjs"
 import {
   ArenaChromiumTransport,
+  buildUserAgentOverride,
   defaultChromiumProfileDir,
   defaultHeadlessProfileDir,
   findHeadlessChromiumPids,
@@ -630,4 +631,39 @@ test("17. DevToolsActivePort parsing", () => {
   fs.writeFileSync(path.join(dir, "DevToolsActivePort"), "garbage")
   assert.equal(readDevToolsActivePort(dir), 0)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test("18. Headless Chromium is presented to arena.ai as regular Chrome", () => {
+  const ua =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36"
+  const brands = [
+    { brand: "Not.A/Brand", version: "99" },
+    { brand: "HeadlessChrome", version: "159" },
+    { brand: "Chromium", version: "159" },
+  ]
+  const o = buildUserAgentOverride({
+    ua,
+    brands,
+    platform: "macOS",
+    hi: { platform: "macOS", platformVersion: "15.6.0", architecture: "arm", bitness: "64", model: "", wow64: false,
+      fullVersionList: [{ brand: "HeadlessChrome", version: "159.0.1.2" }, { brand: "Chromium", version: "159.0.1.2" }] },
+  })
+  assert.equal(o.userAgent, ua.replace("HeadlessChrome", "Chrome"))
+  assert.ok(!JSON.stringify(o).includes("Headless"))
+  assert.deepEqual(o.userAgentMetadata.brands.map((b) => b.brand), ["Not.A/Brand", "Google Chrome", "Chromium"])
+  assert.equal(o.userAgentMetadata.fullVersionList[0].brand, "Google Chrome")
+  assert.equal(o.userAgentMetadata.platform, "macOS")
+  assert.equal(o.userAgentMetadata.mobile, false)
+  // Without client hints (about:blank) brands are synthesized from the UA version
+  const bare = buildUserAgentOverride({ ua })
+  assert.equal(bare.userAgent, ua.replace("HeadlessChrome", "Chrome"))
+  assert.deepEqual(bare.userAgentMetadata.brands.map((b) => [b.brand, b.version]), [
+    ["Google Chrome", "159"],
+    ["Chromium", "159"],
+    ["Not_A Brand", "24"],
+  ])
+  assert.equal(bare.userAgentMetadata.platform, "macOS")
+  // Nothing to hide -> no override
+  assert.equal(buildUserAgentOverride({ ua: ua.replace("HeadlessChrome", "Chrome") }), null)
+  assert.equal(buildUserAgentOverride({}), null)
 })

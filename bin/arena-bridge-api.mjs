@@ -9,6 +9,7 @@ import {
   ARENA_ORIGIN,
   createArenaAuthClient,
   defaultStateDir,
+  extractAuthExpiryMs,
   isTruncatedArenaAuthToken,
   normalizeArenaAuthInput,
 } from "../src/arena-auth.mjs"
@@ -309,7 +310,19 @@ async function runCli() {
       saveCreds(updated)
       return updated
     }
-    return saved
+    return {
+      ...saved,
+      // arena.ai refreshed the session in the browser: save it, since the old refresh
+      // token is now retired and replaying it would revoke the login session.
+      onTokenRotated: (token) => {
+        const latest = loadSavedCreds() || saved
+        saveCreds({
+          ...latest,
+          token,
+          expiresAt: extractAuthExpiryMs(token) || latest.expiresAt,
+        })
+      },
+    }
   }
 
   const { server, apiKey } = createStandaloneApiServer({

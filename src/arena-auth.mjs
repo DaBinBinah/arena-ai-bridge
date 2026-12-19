@@ -143,6 +143,31 @@ export function extractAuthExpiryMs(token) {
   return 0
 }
 
+/**
+ * Supabase identity of an arena-auth session: which login session (`session_id`) of which
+ * user (`sub`) it belongs to, and when its access token expires.
+ */
+export function arenaSessionIdentity(token) {
+  const session = decodeArenaAuthSessionToken(token)
+  const jwt = session?.access_token ? decodeJwtPayload(session.access_token) : null
+  if (!jwt || typeof jwt.session_id !== "string" || !jwt.session_id) return null
+  return { sessionId: jwt.session_id, sub: String(jwt.sub || ""), expiresMs: extractAuthExpiryMs(token) }
+}
+
+/**
+ * arena.ai's server refreshes an expired session on its own and sends the new tokens back
+ * as Set-Cookie; Supabase then retires the old refresh token, and presenting it again
+ * revokes the whole login session. So when the browser holds a later token of the same
+ * login session than the one we have stored, that browser token is the one to use (and keep).
+ */
+export function isFresherSameSession(stored, candidate) {
+  if (!candidate || candidate === stored) return false
+  const a = arenaSessionIdentity(stored)
+  const b = arenaSessionIdentity(candidate)
+  if (!a || !b) return false
+  return a.sessionId === b.sessionId && a.sub === b.sub && b.expiresMs > a.expiresMs
+}
+
 export function extractAccountId(token) {
   const session = decodeArenaAuthSessionToken(token)
   if (session) {

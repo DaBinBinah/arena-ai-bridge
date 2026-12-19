@@ -11,6 +11,7 @@ import {
   decodeArenaAuthSessionToken,
   encodeArenaAuthSessionToken,
   formatArenaAuthCookiePairs,
+  isFresherSameSession,
   isTruncatedArenaAuthToken,
   normalizeArenaAuthInput,
   redactSecrets,
@@ -20,6 +21,7 @@ import {
   ArenaChromiumTransport,
   buildUserAgentOverride,
   clearArenaCookies,
+  isOrphanPid,
   defaultChromiumProfileDir,
   defaultHeadlessProfileDir,
   findHeadlessChromiumPids,
@@ -759,6 +761,7 @@ test("21. Concurrent requests from different accounts never go out with each oth
     sentWith[url] = jar
     return new Response("ok")
   }
+  t.readJarAuthToken = async () => jar
   await Promise.all(
     ["A", "B", "C", "A2", "B2"].map((acct) => t.fetchWithAuth(acct, {}, { token: `token-${acct}` })),
   )
@@ -804,4 +807,119 @@ test("22. Browser login starts signed out so another account can be added", asyn
     login.indexOf("clearArenaCookies(cdp") < login.indexOf("Page.navigate"),
     "cookies are cleared before arena.ai is opened",
   )
+})
+
+function makeSessionToken({ sessionId, exp, sub = "user-1" }) {
+  const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
+  const jwt = `${b64u({ alg: "HS256" })}.${b64u({ sub, session_id: sessionId, exp, email: "test@example.com" })}.sig`
+  return encodeArenaAuthSessionToken({
+    access_token: jwt,
+    refresh_token: `rt-${sessionId}-${exp}`,
+    expires_at: exp,
+    user: { id: sub, email: "test@example.com" },
+  })
+}
+
+test("23. A session arena.ai refreshed in the browser is kept and handed back, never overwritten", async () => {
+  const old = makeSessionToken({ sessionId: "s1", exp: 1000 })
+  const newer = makeSessionToken({ sessionId: "s1", exp: 5000 })
+  const otherSession = makeSessionToken({ sessionId: "s2", exp: 9000 })
+  const otherUser = makeSessionToken({ sessionId: "s1", exp: 9000, sub: "user-2" })
+  assert.ok(isFresherSameSession(old, newer))
+  assert.ok(!isFresherSameSession(newer, old))
+  assert.ok(!isFresherSameSession(old, otherSession), "a different login session is never adopted")
+  assert.ok(!isFresherSameSession(old, otherUser), "another user's session is never adopted")
+
+  // A fake browser: the jar holds cookies; arena.ai answering a request refreshes them.
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  let jar = []
+  const setJar = (token) => {
+    jar = formatArenaAuthCookiePairs(token).map(([name, value]) => ({ name, value, domain: ".arena.example", path: "/" }))
+  }
+  t.ensureStarted = async () => ({
+    async send(method, params) {
+      if (method === "Network.getCookies") return { cookies: jar }
+      if (method === "Network.deleteCookies") jar = jar.filter((c) => c.name !== params.name)
+      if (method === "Network.setCookie") jar.push({ name: params.name, value: params.value, domain: params.domain, path: "/" })
+      return {}
+    },
+  })
+  let refreshTo = ""
+  t.fetch = async () => {
+    if (refreshTo) setJar(refreshTo)
+    return new Response("ok")
+  }
+
+  // 1) The server refreshes the session while answering: the new token is reported.
+  const rotations = []
+  refreshTo = newer
+  await t.fetchWithAuth("u", {}, { token: old, onTokenRotated: (tok) => rotations.push(tok) })
+  assert.deepEqual(rotations, [newer])
+
+  // 2) Plugin restart: a new transport finds the refreshed session in the browser and must
+  //    not write the stored (retired) one back over it.
+  t.lastSyncedToken = ""
+  refreshTo = ""
+  const rotations2 = []
+  await t.fetchWithAuth("u", {}, { token: old, onTokenRotated: (tok) => rotations2.push(tok) })
+  assert.deepEqual(rotations2, [newer])
+  assert.equal(
+    (await t.readJarAuthToken()) === newer,
+    true,
+    "the browser still holds the refreshed session",
+  )
+
+  // 3) A different login session in the jar (e.g. the user signed in again) is replaced.
+  setJar(otherSession)
+  t.lastSyncedToken = ""
+  const rotations3 = []
+  await t.fetchWithAuth("u", {}, { token: newer, onTokenRotated: (tok) => rotations3.push(tok) })
+  assert.deepEqual(rotations3, [])
+  assert.equal(await t.readJarAuthToken(), newer)
+})
+
+test("24. Only orphaned headless browsers are reaped, never one a live transport drives", () => {
+  const alive = new Set([500])
+  const isAlive = (pid) => alive.has(pid)
+  assert.equal(isOrphanPid(10, { getParent: () => 1, isAlive }), true, "re-parented to launchd/init")
+  assert.equal(isOrphanPid(10, { getParent: () => 777, isAlive }), true, "parent has exited")
+  assert.equal(isOrphanPid(10, { getParent: () => 500, isAlive }), false, "parent (a plugin host) is alive")
+  assert.equal(isOrphanPid(10, { getParent: () => 0, isAlive }), false, "unknown: leave it alone")
+})
+
+test("25. Provider stores a session arena.ai rotated, so a restart doesn't replay the old one", async () => {
+  const old = makeSessionToken({ sessionId: "s1", exp: 1000 })
+  const newer = makeSessionToken({ sessionId: "s1", exp: 4102444800 })
+  const saved = []
+  let usedToken = ""
+  const fakeChromium = {
+    async mintRecaptchaV3Token() {
+      return "recaptcha"
+    },
+    async fetchWithAuth(url, init, { token, onTokenRotated }) {
+      usedToken = token
+      await onTokenRotated(newer)
+      const body = 'a0:"hi"\nad:{"finishReason":"stop"}\n'
+      return new Response(body, { status: 200, headers: { "content-type": "text/plain" } })
+    },
+  }
+  const hooks = createArenaProviderHooks(
+    { client: { auth: { set: async (req) => saved.push(req.body) } } },
+    { fetchImpl: async () => new Response("{}", { status: 404 }), getChromiumTransport: () => fakeChromium },
+  )
+  const auth = { type: "oauth", access: old, refresh: JSON.stringify({ extraCookies: {} }), expires: 4102444800000 }
+  const loaded = await hooks.auth.loader(async () => auth)
+  const chat = (n) =>
+    loaded.fetch("https://arena.local/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra-medium", messages: [{ role: "user", content: `hi ${n}` }] }),
+    })
+  const r1 = await chat(1)
+  await r1.text()
+  assert.equal(saved.length, 1, "rotated session persisted to Magpie")
+  assert.equal(saved[0].access, newer)
+  const r2 = await chat(2)
+  await r2.text()
+  assert.equal(usedToken, newer, "the next request uses the rotated session, not the retired one")
 })

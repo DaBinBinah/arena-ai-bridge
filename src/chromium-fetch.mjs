@@ -16,6 +16,7 @@ import {
   extractAccountId,
   extractAuthExpiryMs,
   formatArenaAuthCookiePairs,
+  isFresherSameSession,
 } from "./arena-auth.mjs"
 
 const BROWSER_CANDIDATES = {
@@ -152,6 +153,23 @@ async function killPids(pids, { graceMs = 3000 } = {}) {
   return live.length
 }
 
+function parentPid(pid) {
+  try {
+    const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 })
+    const ppid = Number(String(out).trim())
+    return Number.isFinite(ppid) ? ppid : 0
+  } catch {
+    return 0
+  }
+}
+
+/** True when `pid`'s parent is gone (re-parented to init/launchd), i.e. nobody drives it. */
+export function isOrphanPid(pid, { getParent = parentPid, isAlive = pidAlive } = {}) {
+  const ppid = getParent(pid)
+  if (!ppid) return false
+  return ppid === 1 || !isAlive(ppid)
+}
+
 function readSingletonLock(profileDir) {
   try {
     const target = fs.readlinkSync(path.join(profileDir, "SingletonLock"))
@@ -168,14 +186,21 @@ function readSingletonLock(profileDir) {
  * stale Singleton* lock files. Never touches a process that is not a headless Chromium on
  * exactly this --user-data-dir.
  */
-export async function releaseHeadlessProfile(profileDir) {
-  const orphans = findHeadlessChromiumPids(profileDir)
+export async function releaseHeadlessProfile(profileDir, { isOrphan = isOrphanPid } = {}) {
+  // A headless Chromium whose parent is still alive belongs to a running transport (another
+  // plugin host, or the standalone gateway). Killing it would cut that transport's requests
+  // and throw away the cookies arena.ai rotated in it, so only true orphans are reaped.
+  const found = findHeadlessChromiumPids(profileDir)
+  const orphans = found.filter((pid) => isOrphan(pid))
   const killed = orphans.length ? await killPids(orphans) : 0
+  if (found.length > orphans.length) {
+    return { killed, cleared: false, heldBy: found.find((pid) => !orphans.includes(pid)) }
+  }
 
   const lock = readSingletonLock(profileDir)
   if (lock && lock.host === os.hostname() && pidAlive(lock.pid)) {
     const cmd = processCommandLine(lock.pid)
-    if (cmd.includes("--headless") && cmd.includes(`--user-data-dir=${profileDir}`)) {
+    if (cmd.includes("--headless") && cmd.includes(`--user-data-dir=${profileDir}`) && isOrphan(lock.pid)) {
       await killPids([lock.pid])
     } else {
       // Held by something we do not own (e.g. a visible window on this dir): leave it.
@@ -630,7 +655,10 @@ export class ArenaChromiumTransport {
       // ignore
     }
     try {
-      await releaseHeadlessProfile(this.profileDir)
+      const released = await releaseHeadlessProfile(this.profileDir)
+      if (released.heldBy) {
+        throw new Error(`in use by another running transport (pid ${released.heldBy})`)
+      }
       return await this._spawnChromium(bin, this.profileDir, { signal })
     } catch (err) {
       if (signal?.aborted) throw err
@@ -883,13 +911,32 @@ export class ArenaChromiumTransport {
     throw lastErr || new Error("Timed out waiting for an arena.ai execution context")
   }
 
+  /** The arena-auth session the browser's cookie jar holds right now ("" if none). */
+  async readJarAuthToken({ signal } = {}) {
+    const cdp = await this.ensureStarted({ signal })
+    const res = await cdp.send("Network.getCookies", { urls: [this.origin] }).catch(() => ({ cookies: [] }))
+    return combineSplitArenaCookies(res?.cookies || []).token || ""
+  }
+
+  /**
+   * Puts `token`'s cookies in the browser and returns the token now in effect. When the jar
+   * already holds a later token of the same login session (arena.ai refreshed it here),
+   * that one is kept and returned: writing the older one back would replay a retired
+   * refresh token, and Supabase revokes the whole session for that.
+   */
   async syncAuthCookies(token, extraCookies = {}, { signal } = {}) {
     const cleanToken = String(token || "").trim()
     const cdp = await this.ensureStarted({ signal })
-    if (cleanToken && cleanToken === this.lastSyncedToken) return
+    if (cleanToken && cleanToken === this.lastSyncedToken) return cleanToken
+
+    const existing = await cdp.send("Network.getCookies", { urls: [this.origin] }).catch(() => ({ cookies: [] }))
+    const jarToken = combineSplitArenaCookies(existing?.cookies || []).token || ""
+    if (jarToken && isFresherSameSession(cleanToken, jarToken)) {
+      this.lastSyncedToken = jarToken
+      return jarToken
+    }
 
     // Clear stale arena-auth-prod-v1 chunks so old chunks cannot corrupt the session
-    const existing = await cdp.send("Network.getCookies", { urls: [this.origin] }).catch(() => ({ cookies: [] }))
     for (const c of existing.cookies || []) {
       if (c.name === ARENA_AUTH_COOKIE || c.name.startsWith(`${ARENA_AUTH_COOKIE}.`)) {
         await cdp
@@ -928,6 +975,7 @@ export class ArenaChromiumTransport {
     }
 
     this.lastSyncedToken = cleanToken
+    return cleanToken
   }
 
   /**
@@ -946,14 +994,37 @@ export class ArenaChromiumTransport {
     return prev.then(() => release)
   }
 
-  async fetchWithAuth(url, init = {}, { token, extraCookies = {} } = {}) {
+  /**
+   * `onTokenRotated(newToken)` is called when the account's session token changed in the
+   * browser (arena.ai refreshed it), so the caller can store it in place of the old one.
+   */
+  async fetchWithAuth(url, init = {}, { token, extraCookies = {}, onTokenRotated } = {}) {
+    const stored = String(token || "").trim()
+    let rotated = ""
+    let response
     const release = await this._acquireAuthLock()
     try {
-      await this.syncAuthCookies(token, extraCookies, { signal: init.signal })
-      return await this.fetch(url, init)
+      let effective = await this.syncAuthCookies(stored, extraCookies, { signal: init.signal })
+      response = await this.fetch(url, init)
+      // Response headers are in, so any Set-Cookie refresh has landed in the jar; read it
+      // while still holding the lock, before another account's cookies replace it.
+      const after = await this.readJarAuthToken({ signal: init.signal }).catch(() => "")
+      if (after && isFresherSameSession(effective, after)) {
+        this.lastSyncedToken = after
+        effective = after
+      }
+      if (effective && effective !== stored) rotated = effective
     } finally {
       release()
     }
+    if (rotated && typeof onTokenRotated === "function") {
+      try {
+        await onTokenRotated(rotated)
+      } catch {
+        // Persisting is best effort; the request itself already succeeded.
+      }
+    }
+    return response
   }
 
   async mintRecaptchaV3Token({

@@ -237,7 +237,22 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       expiresAt: activeExpires,
       accountId: activeAccount,
       extraCookies: activeExtra,
+      onTokenRotated: (newToken) => rememberRotatedToken(cred, lockKey, newToken, activeExtra),
     }
+  }
+
+  // arena.ai refreshes an expired session server-side and hands the new tokens back as
+  // cookies. Keep them in memory and in Magpie's stored auth: the old refresh token is
+  // retired, and sending it again (e.g. after a plugin restart) revokes the login session.
+  async function rememberRotatedToken(cred, lockKey, newToken, extraCookies) {
+    const refreshed = {
+      token: newToken,
+      expiresAt: extractAuthExpiryMs(newToken) || Date.now() + 55 * 60 * 1000,
+      accountId: extractAccountId(newToken) || cred.accountId,
+      extraCookies: extraCookies || cred.extraCookies || {},
+    }
+    memRotated.set(lockKey, refreshed)
+    await persistRefreshedAuth(cred, refreshed)
   }
 
   async function fetchLiveModels(_providerOrGetAuth, _ctx) {

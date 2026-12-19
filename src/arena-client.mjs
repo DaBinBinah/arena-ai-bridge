@@ -198,6 +198,12 @@ export function createArenaClient({
         return chromium.fetchWithAuth(url, init, {
           token: authState.token,
           extraCookies: authState.extraCookies || {},
+          // arena.ai refreshed the session inside the browser: keep the new token so the
+          // retired one is never sent again (that would revoke the login session).
+          onTokenRotated: async (newToken) => {
+            authState.token = newToken
+            await authState.onTokenRotated?.(newToken)
+          },
         })
       }
       await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })

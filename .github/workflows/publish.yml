@@ -1,8 +1,9 @@
 name: Publish to npm
 
-# Token-free publishing via npm Trusted Publishing (OIDC).
-# Configure once on npmjs.com: package -> Settings -> Trusted Publisher ->
-# GitHub Actions, owner DaBinBinah, repo arena-ai-bridge, workflow publish.yml.
+# Token-free staged publishing via npm Trusted Publishing (OIDC).
+# CI only *stages* the version; a maintainer approves it with 2FA on npmjs.com
+# (package -> Staged Packages) or with `npm stage approve <stage-id>`.
+# Trusted Publisher on npmjs.com: GitHub Actions, DaBinBinah/arena-ai-bridge, publish.yml.
 on:
   workflow_dispatch:
   release:
@@ -23,10 +24,11 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm install -g npm@latest
       - run: npm test
-      - name: Publish (skip if this version is already on npm)
+      - name: Stage for publishing (skip if this version is already on npm)
         run: |
           VERSION=$(node -p "require('./package.json').version")
           if npm view "arena-ai-bridge@$VERSION" version >/dev/null 2>&1; then
             echo "arena-ai-bridge@$VERSION is already published"; exit 0
           fi
-          npm publish --access public --tag latest
+          npm stage publish --access public --tag latest
+          echo "Staged arena-ai-bridge@$VERSION - approve it on npmjs.com (Staged Packages) to make it live." 

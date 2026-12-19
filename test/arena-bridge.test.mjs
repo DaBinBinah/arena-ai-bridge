@@ -16,6 +16,7 @@ import {
   redactSecrets,
 } from "../src/arena-auth.mjs"
 import { createArenaClient } from "../src/arena-client.mjs"
+import { ArenaChromiumTransport, isTransientContextError } from "../src/chromium-fetch.mjs"
 import { createModelCatalog, normalizeModelId } from "../src/arena-models.mjs"
 import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
 import { createToolCallSplitter } from "../src/tool-bridge.mjs"
@@ -509,4 +510,92 @@ test("12. redactSecrets strips base64 sessions, JWTs, and Bearer tokens", () => 
   const out = redactSecrets(`Failed: arena-auth-prod-v1.0=${tok} Authorization: Bearer sk_live_abcdef123456`)
   assert.ok(!out.includes(tok))
   assert.ok(!out.includes("sk_live_abcdef123456"))
+})
+
+test("13. Chromium transport retries evaluate on 'Cannot find default execution context'", async () => {
+  assert.ok(isTransientContextError(new Error("CDP Runtime.evaluate: Cannot find default execution context")))
+  assert.ok(isTransientContextError(new Error("CDP Runtime.evaluate: Execution context was destroyed.")))
+  assert.ok(!isTransientContextError(new Error("CDP Runtime.evaluate: SyntaxError")))
+
+  const origin = "https://arena.example"
+  const t = new ArenaChromiumTransport({ origin, profileDir: os.tmpdir(), pageReadyTimeoutMs: 5000 })
+  let userEvalFailures = 2
+  const calls = []
+  t.proc = { exitCode: null, kill() {} }
+  t.bindingReady = true
+  t.mainContextId = 1
+  t.contextEpoch = 1
+  t.cdp = {
+    closed: false,
+    async send(method, params) {
+      calls.push(params?.expression?.includes("location.origin") ? "probe" : "user")
+      if (params?.expression?.includes("location.origin")) {
+        return { result: { value: { state: "complete", origin, href: `${origin}/`, cf: false } } }
+      }
+      if (userEvalFailures-- > 0) throw new Error("CDP Runtime.evaluate: Cannot find default execution context")
+      return { result: { value: 42 } }
+    },
+    close() {},
+  }
+  const res = await t._evaluate({ expression: "40 + 2", returnByValue: true })
+  assert.equal(res.result.value, 42)
+  assert.deepEqual(calls, ["probe", "user", "probe", "user", "probe", "user"])
+  t.proc = null
+  t.cdp = null
+})
+
+test("14. Page reload fails only streams already running, not queued ones", () => {
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  const got = {}
+  t.streamHandlers.set("running", (e) => (got.running = e))
+  t.streamHandlers.set("queued", (e) => (got.queued = e))
+  t.startedStreams.add("running")
+  t.mainContextId = 7
+  t._onMainContextGone()
+  assert.equal(got.running?.type, "error")
+  assert.match(got.running.message, /reloaded/)
+  assert.equal(got.queued, undefined)
+  assert.ok(t.streamHandlers.has("queued"))
+  assert.equal(t.mainContextId, 0)
+})
+
+test("15. Arena client transparently retries once when the Chromium page reloads", async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-x", publicName: "gpt-6.3-astra-medium" }] }]))
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  try {
+    let fetches = 0
+    const fakeChromium = {
+      async syncAuthCookies() {},
+      async mintRecaptchaV3Token() {
+        return "tok"
+      },
+      async fetch() {
+        fetches += 1
+        if (fetches === 1) {
+          throw new Error("arena.ai page reloaded in background Chromium during the request; please retry")
+        }
+        return new Response('a0:"pong"\nad:{"finishReason":"stop"}\n', { status: 200 })
+      },
+    }
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => fakeChromium,
+      getTransportMode: () => "chromium",
+    })
+    const r = await client.handleOpenAIChat(
+      { model: "gpt-6.3-astra-medium", stream: false, messages: [{ role: "user", content: "ping" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(r.status, 200)
+    const j = await r.json()
+    assert.ok(j.choices[0].message.content.includes("pong"))
+    assert.equal(fetches, 2)
+  } finally {
+    srv.close()
+  }
 })

@@ -16,6 +16,7 @@ export const CREATE_EVALUATION_PATH = "/nextjs-api/stream/create-evaluation"
 export const POST_EVALUATION_PATH = "/nextjs-api/stream/post-to-evaluation"
 
 const MAX_SESSIONS = 128
+const CHROMIUM_COOLDOWN_MS = 5 * 60 * 1000
 
 function extractTextFromContent(content) {
   if (typeof content === "string") return content
@@ -164,6 +165,8 @@ export function createArenaClient({
     return `${accountKey}:${modelId}:${hash}`
   }
 
+  let chromiumCooldownUntil = 0
+
   async function sendUpstream({
     url,
     payload,
@@ -172,27 +175,36 @@ export function createArenaClient({
     forceFreshRecaptcha = false,
   }) {
     const mode = String(getTransportMode?.() || "auto").toLowerCase()
-    const chromium = mode !== "node" ? getChromiumTransport?.() : null
+    // In auto mode, after a transport failure (e.g. Cloudflare challenge in the background
+    // browser) skip Chromium for a while so requests do not pay the page-load timeout each time.
+    const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
+    const chromium = useChromium ? getChromiumTransport?.() : null
 
     if (chromium) {
-      await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
-      let recaptchaToken = authState.recaptchaToken || ""
-      if (!recaptchaToken || forceFreshRecaptcha) {
-        recaptchaToken = await chromium.mintRecaptchaV3Token({
-          force: forceFreshRecaptcha,
+      try {
+        await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
+        let recaptchaToken = authState.recaptchaToken || ""
+        if (!recaptchaToken || forceFreshRecaptcha) {
+          recaptchaToken = await chromium.mintRecaptchaV3Token({
+            force: forceFreshRecaptcha,
+            signal,
+          })
+        }
+        const bodyPayload = { ...payload, recaptchaV3Token: recaptchaToken }
+        return await chromium.fetch(url, {
+          method: "POST",
+          headers: {
+            "content-type": "text/plain;charset=UTF-8",
+            accept: "*/*",
+          },
+          body: JSON.stringify(bodyPayload),
           signal,
         })
+      } catch (err) {
+        // Forced Chromium mode surfaces the error; auto mode falls back to direct HTTP.
+        if (mode !== "auto" || signal?.aborted) throw err
+        chromiumCooldownUntil = Date.now() + CHROMIUM_COOLDOWN_MS
       }
-      const bodyPayload = { ...payload, recaptchaV3Token: recaptchaToken }
-      return chromium.fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "text/plain;charset=UTF-8",
-          accept: "*/*",
-        },
-        body: JSON.stringify(bodyPayload),
-        signal,
-      })
     }
 
     // Direct Node / Bun HTTP transport
@@ -255,7 +267,19 @@ export function createArenaClient({
     const toolSection = toolBridgeOn ? buildToolPromptSection(tools, toolChoice) : ""
     const nonSystemMessages = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
 
-    let authState = await resolveAuth({ forceRefresh: false, signal })
+    let authState
+    try {
+      authState = await resolveAuth({ forceRefresh: false, signal })
+    } catch (err) {
+      return {
+        errorResponse: errorJsonResponse({
+          status: 401,
+          type: "authentication_error",
+          message: err?.message || "Arena authentication failed.",
+          protocol,
+        }),
+      }
+    }
     if (!authState?.token) {
       return {
         errorResponse: errorJsonResponse({

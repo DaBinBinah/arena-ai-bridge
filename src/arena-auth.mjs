@@ -13,7 +13,9 @@ export const RECAPTCHA_ACTION = "chat_submit"
 export const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
-const ARENA_COOKIE_PAIR_RE = /(?:^|[;\s])(arena-auth-prod-v1(?:\.(\d+))?)=([^;\s]+)/g
+const ARENA_COOKIE_PAIR_RE = /(?:^|[;\s])(arena-auth-prod-v1(?:\.(\d+))?)\s*=\s*([^;\s]+)/g
+// DevTools Application → Cookies table rows: "arena-auth-prod-v1.0<TAB>base64-..."
+const ARENA_COOKIE_TABLE_RE = /(?:^|\r?\n)[ \t]*(arena-auth-prod-v1(?:\.(\d+))?)[ \t]+([^\s]+)/g
 const EXTRA_COOKIE_NAMES = new Set(["cf_clearance", "__cf_bm", "_cfuvid", "provisional_user_id"])
 
 export class ArenaAuthError extends Error {
@@ -240,30 +242,38 @@ export function normalizeArenaAuthInput(raw) {
     }
   }
 
-  // 3) Cookie header or key=value pairs
-  ARENA_COOKIE_PAIR_RE.lastIndex = 0
-  const chunks = new Map()
-  let baseVal = ""
-  let matchedAny = false
-  let m
-  while ((m = ARENA_COOKIE_PAIR_RE.exec(text)) !== null) {
-    matchedAny = true
-    const name = m[1]
-    const idxStr = m[2]
-    const val = String(m[3] || "")
-      .trim()
-      .replace(/^["']|["']$/g, "")
-    if (!val) continue
-    if (idxStr !== undefined && /^\d+$/.test(idxStr)) {
-      chunks.set(Number(idxStr), val)
-    } else if (name === ARENA_AUTH_COOKIE && !baseVal) {
-      baseVal = val
+  // 3) Cookie header or key=value pairs (also accept "name = value" spacing)
+  const collectPairs = (re) => {
+    re.lastIndex = 0
+    const found = new Map()
+    let base = ""
+    let any = false
+    let hit
+    while ((hit = re.exec(text)) !== null) {
+      any = true
+      const name = hit[1]
+      const idxStr = hit[2]
+      const val = String(hit[3] || "")
+        .trim()
+        .replace(/^["']|["']$/g, "")
+      if (!val) continue
+      if (idxStr !== undefined && /^\d+$/.test(idxStr)) {
+        found.set(Number(idxStr), val)
+      } else if (name === ARENA_AUTH_COOKIE && !base) {
+        base = val
+      }
     }
+    return { any, chunks: found, baseVal: base }
   }
-  if (matchedAny) {
+
+  let parsed = collectPairs(ARENA_COOKIE_PAIR_RE)
+  // DevTools "Application → Cookies" table copy (tab/space separated, no '=')
+  if (!parsed.any) parsed = collectPairs(ARENA_COOKIE_TABLE_RE)
+  const { chunks, baseVal } = parsed
+  if (parsed.any) {
     const extraCookies = {}
     for (const extraName of EXTRA_COOKIE_NAMES) {
-      const re = new RegExp(`(?:^|[;\\s])${extraName}=([^;\\s]+)`)
+      const re = new RegExp(`(?:^|[;\\s])${extraName}\\s*=\\s*([^;\\s]+)`)
       const em = re.exec(text)
       if (em && em[1]) extraCookies[extraName] = em[1].trim()
     }

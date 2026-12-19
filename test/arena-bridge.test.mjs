@@ -669,6 +669,7 @@ test("18. Headless Chromium is presented to arena.ai as regular Chrome", () => {
   assert.equal(buildUserAgentOverride({}), null)
 })
 
+
 const TIER_CATALOG = [
   {
     arena: "text",
@@ -740,5 +741,143 @@ test("20. arena.ai refusals are explained instead of looking like API errors", a
     assert.match(j.error.message, /Premium/)
   } finally {
     srv.close()
+  }
+})
+
+test("21. Cookie paste formats: DevTools table rows and spaced '=' normalize to the same token", () => {
+  const token = makeLongSessionToken()
+  const pairs = formatArenaAuthCookiePairs(token)
+  const table = pairs.map(([k, v]) => `${k}\t${v}`).join("\n")
+  const spaced = pairs.map(([k, v]) => `${k} = ${v}`).join("; ")
+  assert.equal(normalizeArenaAuthInput(table).token, token)
+  assert.equal(normalizeArenaAuthInput(spaced).token, token)
+})
+
+test("22. Auto transport falls back to direct HTTP when the background Chromium fails", async () => {
+  const token = makeFakeSessionToken()
+  let directCalls = 0
+  let chromiumCalls = 0
+  const fakeFetch = async () => {
+    directCalls += 1
+    return new Response('a0:"fallback ok"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const fakeChromium = {
+    async syncAuthCookies() {},
+    async mintRecaptchaV3Token() {
+      return "tok"
+    },
+    async fetch() {
+      chromiumCalls += 1
+      throw new Error("arena.ai did not finish loading ... Cloudflare challenge")
+    },
+  }
+  const client = createArenaClient({
+    origin: "https://arena.local",
+    modelCatalog: { resolveModel: async (m) => ({ id: m, upstreamId: m, modality: "chat" }) },
+    fetchImpl: fakeFetch,
+    getChromiumTransport: () => fakeChromium,
+    getTransportMode: () => "auto",
+  })
+  const resp = await client.handleOpenAIChat(
+    { model: "claude-opus-5.5-high", stream: false, messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token, accountId: "acc" }),
+  )
+  assert.equal(resp.status, 200)
+  assert.equal(chromiumCalls, 1)
+  assert.equal(directCalls, 1)
+  const j = await resp.json()
+  assert.equal(j.choices[0].message.content, "fallback ok")
+})
+
+test("23. Expired cookie-only session yields an actionable JSON 401 (not an uncaught throw)", async () => {
+  const expiredToken = makeFakeSessionToken({ expires_at: 1000 })
+  const hooks = createArenaProviderHooks(
+    {},
+    { fetchImpl: async () => new Response("[]", { status: 200 }), getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${expiredToken}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 401)
+  const body = await resp.json()
+  assert.match(body.error.message, /expired/i)
+  assert.match(body.error.message, /cookie/i)
+})
+
+test("24. ARENA_SUPABASE_ANON_KEY enables refresh_token renewal for cookie-only sessions", async () => {
+  const jwtPayload = (p) =>
+    `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify(p)).toString("base64url")}.sig`
+  const expiredSession = makeFakeSessionToken({
+    expires_at: 1000,
+    refresh_token: "rt_fake_12345",
+    access_token: jwtPayload({
+      sub: "u1",
+      email: "test@example.com",
+      exp: 4102444800,
+      iss: "https://proj.supabase.co/auth/v1",
+    }),
+  })
+  const seenCookies = []
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/token?grant_type=refresh_token")) {
+      return new Response(
+        JSON.stringify({
+          access_token: "new-access",
+          refresh_token: "new-refresh",
+          expires_in: 3600,
+          expires_at: 4102444800,
+          token_type: "bearer",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (u.includes("/model-catalog")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    if (u.includes("/stream/")) {
+      seenCookies.push(String(init.headers?.Cookie || init.headers?.cookie || ""))
+      return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const prev = process.env.ARENA_SUPABASE_ANON_KEY
+  process.env.ARENA_SUPABASE_ANON_KEY = "anon-key"
+  try {
+    const hooks = createArenaProviderHooks(
+      {},
+      { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+    )
+    const loader = await hooks.auth.loader(async () => ({
+      type: "api",
+      key: `arena-auth-prod-v1=${expiredSession}`,
+    }))
+    const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(resp.status, 200)
+    assert.ok(seenCookies.length >= 1)
+    assert.ok(seenCookies[0].includes("new-access") || seenCookies[0].includes("base64-"))
+    assert.ok(!seenCookies[0].includes(expiredSession))
+  } finally {
+    if (prev === undefined) delete process.env.ARENA_SUPABASE_ANON_KEY
+    else process.env.ARENA_SUPABASE_ANON_KEY = prev
   }
 })

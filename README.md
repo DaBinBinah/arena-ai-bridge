@@ -7,11 +7,11 @@
 ## 核心特性
 
 - **零依赖原生 Magpie Provider**：安装后直接在 Magpie 的 Provider 列表中登录即用，无需 Python、Playwright 或浏览器扩展。
-- **内置后台 Chromium 传输层**：自动发现本机 Chrome / Edge / Brave，独立持久化 Profile + 随机 CDP 端口，不抢窗口焦点；同一标签页同时完成同源流式 `fetch()`（过 Cloudflare TLS 指纹）与页面内 `grecaptcha.enterprise.execute()`（签发高分 reCAPTCHA v3 Token）。
+- **内置后台 Chromium 传输层**：自动发现本机 Chrome / Edge / Brave，独立持久化 Profile + 随机 CDP 端口，不抢窗口焦点；同一标签页同时完成同源流式 `fetch()`（过 Cloudflare TLS 指纹）与页面内 `grecaptcha.enterprise.execute()`（签发高分 reCAPTCHA v3 Token）。自动模式下若后台 Chromium 启动失败或仍被 Cloudflare 拦截，会回落到直连 HTTP 传输（冷却 5 分钟后重试 Chromium）。
 - **三种登录方式**：
   1. **浏览器一键登录（推荐）**：拉起独立窗口支持 Google / GitHub / 邮箱登录，自动捕获并合并 `arena-auth-prod-v1.0/.1` 分片 Cookie。
   2. **邮箱 + 密码直登**：调用 `POST /nextjs-api/sign-in/email`，支持 `auth.refresh` 与 401 自动续期。
-  3. **手动粘贴 Cookie / Token**：支持整段 `Cookie` 头、`.0/.1` 分片、Cookie-Editor JSON 自动合并，自动拦截残缺单片。
+  3. **手动粘贴 Cookie / Token**：支持整段 `Cookie` 头、`.0/.1` 分片、Cookie-Editor JSON、DevTools Cookies 表格（`名称<TAB>值`）自动合并，自动拦截残缺单片。Cookie 会话过期时会给出明确提示；设置环境变量 `ARENA_SUPABASE_ANON_KEY`（Arena 所用 Supabase 项目的 anon key）后可通过 `refresh_token` 自动续期。
 - **全量实时模型目录**：动态拉取 `https://arena.ai/nextjs-api/model-catalog`（text / code / image / search / video / document 分区）。
 - **Battle-Free UUIDv7**：移植 Arena 的 `seedrandom` (ARC4) 寻址算法，默认寻找连续 80 轮不触发 `direct-battle` 盲测的会话 ID。
 - **完整流式协议解析**：支持 `ag:`（思考）、`a0:`（正文）、`a2:/ak:`（图片/视频）、`ac:`（引用来源）、`a3:`（首事件错误直接映射 HTTP 401/429/503，方便 Magpie 路由回落）。

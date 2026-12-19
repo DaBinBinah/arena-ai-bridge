@@ -105,6 +105,17 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     return resolveTransportMode(readOption("chromium_transport", false))
   }
 
+  // Supabase anon key for refreshing cookie-only sessions via refresh_token.
+  // Optional: without it an expired cookie session reports a clear error instead of
+  // silently sending an expired access token.
+  const getSupabaseAnonKey = () => {
+    const env = String(process.env.ARENA_SUPABASE_ANON_KEY || "").trim()
+    if (env) return env
+    const fromOption = String(readOption("supabase_anon_key", "") || "").trim()
+    if (fromOption) return fromOption
+    return String(options?.supabaseAnonKey || "").trim()
+  }
+
   const getToolBridgeEnabled = () => readOption("tool_bridge", true) !== false
   const getBattleFreeEnabled = () => readOption("battle_free", true) !== false
   const getHidePremium = () => readOption("hide_premium", false) === true
@@ -180,6 +191,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
         email: cred.email,
         password: cred.password,
         extraCookies: cred.extraCookies,
+        supabaseAnonKey: getSupabaseAnonKey(),
         signal,
       })
       if (!refreshed?.token) return null
@@ -216,18 +228,31 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       !activeToken ||
       (activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires)
 
-    if (needsRefresh && (cred.email && cred.password || decodeArenaAuthSessionToken(activeToken)?.refresh_token)) {
-      const refreshed = await refreshCredential(
-        { ...cred, token: activeToken, extraCookies: activeExtra },
-        { signal },
+    if (needsRefresh) {
+      const canRefresh = Boolean(
+        (cred.email && cred.password) || decodeArenaAuthSessionToken(activeToken)?.refresh_token,
       )
-      if (refreshed?.token) {
-        return {
-          token: refreshed.token,
-          expiresAt: refreshed.expiresAt,
-          accountId: refreshed.accountId || activeAccount,
-          extraCookies: refreshed.extraCookies || activeExtra,
+      if (canRefresh) {
+        const refreshed = await refreshCredential(
+          { ...cred, token: activeToken, extraCookies: activeExtra },
+          { signal },
+        )
+        if (refreshed?.token) {
+          return {
+            token: refreshed.token,
+            expiresAt: refreshed.expiresAt,
+            accountId: refreshed.accountId || activeAccount,
+            extraCookies: refreshed.extraCookies || activeExtra,
+          }
         }
+      }
+      // Never silently send an expired token: surface a clear, actionable error.
+      if (activeToken && activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires) {
+        throw new Error(
+          cred.authType === "api"
+            ? "Arena cookie session expired and could not be refreshed automatically. Paste a fresh arena-auth-prod-v1 cookie, or set ARENA_SUPABASE_ANON_KEY to enable refresh_token renewal."
+            : "Arena session expired and could not be refreshed. Sign in again via Browser Login or Email/Password.",
+        )
       }
     }
 

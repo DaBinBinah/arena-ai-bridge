@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import net from "node:net"
+import os from "node:os"
 import path from "node:path"
 import {
   ARENA_AUTH_COOKIE,
@@ -64,8 +65,163 @@ const FORBIDDEN_HEADERS = new Set([
   "via",
 ])
 
+/** Profile used by the visible browser-login window. */
 export function defaultChromiumProfileDir() {
   return path.join(defaultStateDir(), "chromium-profile")
+}
+
+/**
+ * Profile used only by the background (headless) transport. Kept separate from the login
+ * profile so an open login window, or an orphaned headless Chrome from an older plugin
+ * version, can never hold the lock the transport needs. Auth cookies are injected over
+ * CDP on every launch, so this profile carries no credentials of its own.
+ */
+export function defaultHeadlessProfileDir() {
+  return path.join(defaultStateDir(), "chromium-headless-profile")
+}
+
+const SINGLETON_FILES = ["SingletonLock", "SingletonSocket", "SingletonCookie"]
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === "EPERM"
+  }
+}
+
+function processCommandLine(pid) {
+  if (process.platform === "win32") return ""
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 3000 }).trim()
+  } catch {
+    return ""
+  }
+}
+
+/** PIDs of headless Chromium processes whose --user-data-dir is exactly `profileDir`. */
+export function findHeadlessChromiumPids(profileDir, { platform = process.platform, psOutput } = {}) {
+  if (platform === "win32") return []
+  let out = psOutput
+  if (out === undefined) {
+    try {
+      out = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024 * 1024 })
+    } catch {
+      return []
+    }
+  }
+  const flag = `--user-data-dir=${profileDir}`
+  const pids = []
+  for (const line of String(out).split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/)
+    if (!m) continue
+    const cmd = m[2]
+    // Only the browser (top-level) process: helpers carry --type=renderer|gpu-process|...
+    if (cmd.includes("--type=")) continue
+    if (!cmd.includes("--headless")) continue
+    const idx = cmd.indexOf(flag)
+    if (idx === -1) continue
+    const next = cmd.charAt(idx + flag.length)
+    if (next && next !== " ") continue // a different dir that merely starts with this path
+    pids.push(Number(m[1]))
+  }
+  return pids.filter((pid) => pid !== process.pid)
+}
+
+async function killPids(pids, { graceMs = 3000 } = {}) {
+  const live = pids.filter(pidAlive)
+  for (const pid of live) {
+    try {
+      process.kill(pid, "SIGTERM")
+    } catch {
+      // ignore
+    }
+  }
+  const deadline = Date.now() + graceMs
+  while (Date.now() < deadline && live.some(pidAlive)) await sleep(100)
+  for (const pid of live) {
+    if (!pidAlive(pid)) continue
+    try {
+      process.kill(pid, "SIGKILL")
+    } catch {
+      // ignore
+    }
+  }
+  return live.length
+}
+
+function readSingletonLock(profileDir) {
+  try {
+    const target = fs.readlinkSync(path.join(profileDir, "SingletonLock"))
+    const m = String(target).match(/^(.*)-(\d+)$/)
+    return m ? { host: m[1], pid: Number(m[2]) } : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Makes a dedicated headless profile launchable: terminates orphaned headless Chromium
+ * processes still using it (left behind when the host reloads the plugin) and removes
+ * stale Singleton* lock files. Never touches a process that is not a headless Chromium on
+ * exactly this --user-data-dir.
+ */
+export async function releaseHeadlessProfile(profileDir) {
+  const orphans = findHeadlessChromiumPids(profileDir)
+  const killed = orphans.length ? await killPids(orphans) : 0
+
+  const lock = readSingletonLock(profileDir)
+  if (lock && lock.host === os.hostname() && pidAlive(lock.pid)) {
+    const cmd = processCommandLine(lock.pid)
+    if (cmd.includes("--headless") && cmd.includes(`--user-data-dir=${profileDir}`)) {
+      await killPids([lock.pid])
+    } else {
+      // Held by something we do not own (e.g. a visible window on this dir): leave it.
+      return { killed, cleared: false, heldBy: lock.pid }
+    }
+  }
+  let cleared = false
+  for (const name of SINGLETON_FILES) {
+    try {
+      fs.unlinkSync(path.join(profileDir, name))
+      cleared = true
+    } catch {
+      // missing is fine
+    }
+  }
+  return { killed, cleared, heldBy: 0 }
+}
+
+/** Reads `<profile>/DevToolsActivePort` (written by Chromium for --remote-debugging-port=0). */
+export function readDevToolsActivePort(profileDir) {
+  try {
+    const [portLine] = fs.readFileSync(path.join(profileDir, "DevToolsActivePort"), "utf8").split(/\r?\n/)
+    const port = Number(portLine)
+    return Number.isInteger(port) && port > 0 ? port : 0
+  } catch {
+    return 0
+  }
+}
+
+const liveChildren = new Set()
+let exitHookInstalled = false
+function trackChild(proc) {
+  liveChildren.add(proc)
+  proc.once("exit", () => liveChildren.delete(proc))
+  if (exitHookInstalled) return
+  exitHookInstalled = true
+  // Don't leave headless Chromium running after the host process exits.
+  process.once("exit", () => {
+    for (const child of liveChildren) {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // ignore
+      }
+    }
+  })
 }
 
 export function findChromiumBinary({ platform = process.platform, existsSync = fs.existsSync } = {}) {
@@ -255,10 +411,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 export class ArenaChromiumTransport {
   constructor({
     binaryPath,
-    profileDir = defaultChromiumProfileDir(),
+    profileDir = defaultHeadlessProfileDir(),
     origin = ARENA_ORIGIN,
     recaptchaTtlMs = 100_000,
     pageReadyTimeoutMs = 45_000,
+    startupTimeoutMs = 30_000,
     headless = true,
   } = {}) {
     this.binaryPath = binaryPath || null
@@ -268,6 +425,7 @@ export class ArenaChromiumTransport {
       this.origin === String(ARENA_ORIGIN).replace(/\/+$/, "") ? ARENA_DIRECT_URL : `${this.origin}/?mode=direct`
     this.recaptchaTtlMs = recaptchaTtlMs
     this.pageReadyTimeoutMs = pageReadyTimeoutMs
+    this.startupTimeoutMs = startupTimeoutMs
     this.headless = headless
 
     // Main-frame execution context tracking (fed by Runtime.executionContext* events)
@@ -310,28 +468,7 @@ export class ArenaChromiumTransport {
           "No Chromium/Chrome/Edge/Brave binary found. Install Chrome or set ARENA_CHROMIUM_BIN.",
         )
       }
-      fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 })
-      const port = await getFreePort()
-      const args = [
-        ...(this.headless ? ["--headless=new"] : []),
-        `--remote-debugging-port=${port}`,
-        `--user-data-dir=${this.profileDir}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-        "about:blank",
-      ]
-      if (process.platform === "linux" && process.getuid?.() === 0) {
-        args.push("--no-sandbox")
-      }
-
-      const proc = spawn(bin, args, {
-        stdio: "ignore",
-        detached: false,
-      })
+      const { proc, port, targets } = await this._launchWithFallback(bin, { signal })
       this.proc = proc
       this.port = port
       proc.once("exit", () => {
@@ -345,7 +482,6 @@ export class ArenaChromiumTransport {
       })
 
       try {
-        const targets = await waitForCdpEndpoint(port, { signal })
         const pageTarget = targets.find((t) => t.type === "page")
         if (!pageTarget?.webSocketDebuggerUrl) {
           throw new Error("Chromium started but no page target was exposed over CDP.")
@@ -394,6 +530,138 @@ export class ArenaChromiumTransport {
     })
 
     return this.bootPromise
+  }
+
+  /**
+   * Launch on the dedicated profile (after clearing orphans/stale locks); if that still
+   * fails, fall back once to a throwaway profile so a stuck profile can't break requests.
+   */
+  async _launchWithFallback(bin, { signal } = {}) {
+    const errors = []
+    try {
+      // Best effort: reap headless orphans from older versions that used the login profile.
+      const legacy = findHeadlessChromiumPids(defaultChromiumProfileDir())
+      if (legacy.length) await killPids(legacy)
+    } catch {
+      // ignore
+    }
+    try {
+      await releaseHeadlessProfile(this.profileDir)
+      return await this._spawnChromium(bin, this.profileDir, { signal })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      errors.push(`profile ${this.profileDir}: ${err?.message || err}`)
+    }
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arena-bridge-chromium-"))
+    try {
+      const launched = await this._spawnChromium(bin, tmpDir, { signal })
+      launched.proc.once("exit", () => {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true })
+        } catch {
+          // ignore
+        }
+      })
+      return launched
+    } catch (err) {
+      errors.push(`temporary profile: ${err?.message || err}`)
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      } catch {
+        // ignore
+      }
+      throw new Error(`Could not start background Chromium (${bin}). ${errors.join(" | ")}`)
+    }
+  }
+
+  async _spawnChromium(bin, profileDir, { signal, timeoutMs = this.startupTimeoutMs } = {}) {
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+    try {
+      fs.unlinkSync(path.join(profileDir, "DevToolsActivePort"))
+    } catch {
+      // not there
+    }
+    const args = [
+      ...(this.headless ? ["--headless=new"] : []),
+      // Port 0: Chromium picks a free port and reports it (no bind race).
+      "--remote-debugging-port=0",
+      "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${profileDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-blink-features=AutomationControlled",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
+      "about:blank",
+    ]
+    if (process.platform === "linux" && process.getuid?.() === 0) {
+      args.push("--no-sandbox")
+    }
+
+    const proc = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], detached: false })
+    trackChild(proc)
+    let stderrTail = ""
+    let stderrPort = 0
+    proc.stderr?.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4000)
+      const m = stderrTail.match(/DevTools listening on ws:\/\/[^:/\s]+:(\d+)\//)
+      if (m) stderrPort = Number(m[1])
+    })
+    let exited = null
+    let spawnError = null
+    proc.once("exit", (code, sig) => {
+      exited = { code, sig }
+    })
+    proc.once("error", (err) => {
+      spawnError = err
+    })
+    const tail = () => {
+      const lines = stderrTail
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !/^DevTools listening/.test(l))
+      return lines.length ? ` Chromium said: ${lines.slice(-3).join(" / ").slice(0, 400)}` : ""
+    }
+    const kill = () => {
+      try {
+        proc.kill("SIGKILL")
+      } catch {
+        // ignore
+      }
+    }
+
+    const deadline = Date.now() + timeoutMs
+    let lastErr = null
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        kill()
+        throw new Error("Chromium startup aborted")
+      }
+      if (spawnError) throw new Error(`Failed to launch Chromium: ${spawnError.message}`)
+      if (exited) {
+        throw new Error(
+          `Chromium exited during startup (code ${exited.code}${exited.sig ? `, ${exited.sig}` : ""}); the profile may be in use by another Chrome.${tail()}`,
+        )
+      }
+      const port = stderrPort || readDevToolsActivePort(profileDir)
+      if (port) {
+        try {
+          const resp = await fetch(`http://127.0.0.1:${port}/json/list`)
+          if (resp.ok) {
+            const targets = await resp.json()
+            if (Array.isArray(targets)) return { proc, port, targets }
+          }
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      await sleep(150)
+    }
+    kill()
+    throw new Error(
+      `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Chromium DevTools${lastErr ? ` (${lastErr.message})` : ""}.${tail()}`,
+    )
   }
 
   _trackContexts(cdp) {
@@ -860,6 +1128,12 @@ export async function interactiveBrowserLogin({
   }
   // Close any headless instance sharing this profile before opening a visible window
   closeSharedChromiumTransport()
+  try {
+    const orphans = findHeadlessChromiumPids(profileDir)
+    if (orphans.length) await killPids(orphans)
+  } catch {
+    // ignore
+  }
 
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 })
   const port = await getFreePort()

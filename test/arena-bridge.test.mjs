@@ -16,7 +16,14 @@ import {
   redactSecrets,
 } from "../src/arena-auth.mjs"
 import { createArenaClient } from "../src/arena-client.mjs"
-import { ArenaChromiumTransport, isTransientContextError } from "../src/chromium-fetch.mjs"
+import {
+  ArenaChromiumTransport,
+  defaultChromiumProfileDir,
+  defaultHeadlessProfileDir,
+  findHeadlessChromiumPids,
+  isTransientContextError,
+  readDevToolsActivePort,
+} from "../src/chromium-fetch.mjs"
 import { createModelCatalog, normalizeModelId } from "../src/arena-models.mjs"
 import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
 import { createToolCallSplitter } from "../src/tool-bridge.mjs"
@@ -598,4 +605,29 @@ test("15. Arena client transparently retries once when the Chromium page reloads
   } finally {
     srv.close()
   }
+})
+
+test("16. Orphan detection only matches headless browser processes on exactly our profile", () => {
+  const dir = "/Users/me/.config/arena-bridge/chromium-headless-profile"
+  const ps = [
+    `  101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --remote-debugging-port=0 --user-data-dir=${dir} --no-first-run about:blank`,
+    `  102 /Applications/Google Chrome.app/Contents/Frameworks/Helper --type=renderer --headless=new --user-data-dir=${dir}`,
+    `  103 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${dir}`,
+    `  104 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --user-data-dir=${dir}-other about:blank`,
+    "  105 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].join("\n")
+  assert.deepEqual(findHeadlessChromiumPids(dir, { platform: "darwin", psOutput: ps }), [101])
+  assert.deepEqual(findHeadlessChromiumPids(dir, { platform: "win32", psOutput: ps }), [])
+  assert.notEqual(defaultHeadlessProfileDir(), defaultChromiumProfileDir())
+  assert.equal(new ArenaChromiumTransport().profileDir, defaultHeadlessProfileDir())
+})
+
+test("17. DevToolsActivePort parsing", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "arena-dtap-"))
+  assert.equal(readDevToolsActivePort(dir), 0)
+  fs.writeFileSync(path.join(dir, "DevToolsActivePort"), "49415\n/devtools/browser/abc\n")
+  assert.equal(readDevToolsActivePort(dir), 49415)
+  fs.writeFileSync(path.join(dir, "DevToolsActivePort"), "garbage")
+  assert.equal(readDevToolsActivePort(dir), 0)
+  fs.rmSync(dir, { recursive: true, force: true })
 })

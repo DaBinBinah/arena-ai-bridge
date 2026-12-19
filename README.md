@@ -1,4 +1,4 @@
-# arena-bridge
+# arena-ai-bridge
 
 [Magpie](https://github.com/yetone/magpie) / OpenCode 原生 Provider 插件，通过内置后台 Headless Chromium 传输层直连 [arena.ai](https://arena.ai) Evaluation API，零运行时外部依赖，支持 macOS / Windows / Linux（Node.js & Bun）。
 
@@ -20,7 +20,7 @@
 ## 安装（Magpie）
 
 ```bash
-magpie plugin add arena-bridge
+magpie plugin add arena-ai-bridge
 ```
 
 安装后在 Magpie 的 **Providers → Arena Bridge** 中选择任意一种方式登录即可。

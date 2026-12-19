@@ -1,5 +1,5 @@
 {
-  "name": "arena-bridge",
+  "name": "arena-ai-bridge",
   "version": "0.1.0",
   "description": "Magpie / OpenCode Provider 插件：通过内置后台 Chromium 传输层直连 arena.ai Evaluation API（支持浏览器一键登录、邮箱密码/Cookie 登录、全量模型目录、Battle-Free UUIDv7、流式工具调用桥接与独立 OpenAI/Anthropic 网关）",
   "type": "module",
@@ -18,7 +18,7 @@
   ],
   "keywords": [
     "arena",
-    "arena-bridge",
+    "arena-ai-bridge",
     "arena-ai",
     "lmarena",
     "opencode",
@@ -37,11 +37,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/DaBinBinah/arena-bridge.git"
+    "url": "git+https://github.com/DaBinBinah/arena-ai-bridge.git"
   },
-  "homepage": "https://github.com/DaBinBinah/arena-bridge#readme",
+  "homepage": "https://github.com/DaBinBinah/arena-ai-bridge#readme",
   "bugs": {
-    "url": "https://github.com/DaBinBinah/arena-bridge/issues"
+    "url": "https://github.com/DaBinBinah/arena-ai-bridge/issues"
   },
   "engines": {
     "node": ">=18.0.0"

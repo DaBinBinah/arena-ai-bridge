@@ -26,7 +26,7 @@ import {
   readDevToolsActivePort,
 } from "../src/chromium-fetch.mjs"
 import { createModelCatalog, normalizeModelId, parseModelCatalogSections, toMagpieModelsMap } from "../src/arena-models.mjs"
-import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
+import { createArenaProviderHooks, PROVIDER_ID, resolveBackgroundProfile } from "../src/provider.mjs"
 import { explainArenaError } from "../src/stream-parse.mjs"
 import { createToolCallSplitter } from "../src/tool-bridge.mjs"
 import { countSafeDirectBattleTurns, pickDirectBattleSafeSessionId, uuid7 } from "../src/uuid7.mjs"
@@ -669,6 +669,7 @@ test("18. Headless Chromium is presented to arena.ai as regular Chrome", () => {
   assert.equal(buildUserAgentOverride({}), null)
 })
 
+
 const TIER_CATALOG = [
   {
     arena: "text",
@@ -741,4 +742,777 @@ test("20. arena.ai refusals are explained instead of looking like API errors", a
   } finally {
     srv.close()
   }
+})
+
+test("21. Cookie paste formats: DevTools table rows and spaced '=' normalize to the same token", () => {
+  const token = makeLongSessionToken()
+  const pairs = formatArenaAuthCookiePairs(token)
+  const table = pairs.map(([k, v]) => `${k}\t${v}`).join("\n")
+  const spaced = pairs.map(([k, v]) => `${k} = ${v}`).join("; ")
+  assert.equal(normalizeArenaAuthInput(table).token, token)
+  assert.equal(normalizeArenaAuthInput(spaced).token, token)
+})
+
+test("22. Auto transport falls back to direct HTTP when the background Chromium fails", async () => {
+  const token = makeFakeSessionToken()
+  let directCalls = 0
+  let chromiumCalls = 0
+  let directBody = null
+  const fakeFetch = async (_url, init) => {
+    directCalls += 1
+    directBody = JSON.parse(init.body)
+    return new Response('a0:"fallback ok"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const fakeChromium = {
+    async syncAuthCookies() {},
+    async mintRecaptchaV3Token() {
+      return "tok"
+    },
+    async fetch() {
+      chromiumCalls += 1
+      throw new Error("arena.ai did not finish loading ... Cloudflare challenge")
+    },
+  }
+  const client = createArenaClient({
+    origin: "https://arena.local",
+    modelCatalog: { resolveModel: async (m) => ({ id: m, upstreamId: m, modality: "chat" }) },
+    fetchImpl: fakeFetch,
+    getChromiumTransport: () => fakeChromium,
+    getTransportMode: () => "auto",
+  })
+  const resp = await client.handleOpenAIChat(
+    { model: "claude-opus-5.5-high", stream: false, messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token, accountId: "acc" }),
+  )
+  assert.equal(resp.status, 200)
+  assert.equal(chromiumCalls, 1)
+  assert.equal(directCalls, 1)
+  assert.equal(directBody.recaptchaV3Token, "tok")
+  const j = await resp.json()
+  assert.equal(j.choices[0].message.content, "fallback ok")
+})
+
+test("23. Expired cookie-only session yields an actionable JSON 401 (not an uncaught throw)", async () => {
+  const expiredToken = makeFakeSessionToken({ expires_at: 1000 })
+  const hooks = createArenaProviderHooks(
+    {},
+    { fetchImpl: async () => new Response("[]", { status: 200 }), getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${expiredToken}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 401)
+  const body = await resp.json()
+  assert.match(body.error.message, /expired/i)
+  assert.match(body.error.message, /cookie/i)
+})
+
+test("24. ARENA_SUPABASE_ANON_KEY enables refresh_token renewal for cookie-only sessions", async () => {
+  const jwtPayload = (p) =>
+    `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify(p)).toString("base64url")}.sig`
+  const expiredSession = makeFakeSessionToken({
+    expires_at: 1000,
+    refresh_token: "rt_fake_12345",
+    access_token: jwtPayload({
+      sub: "u1",
+      email: "test@example.com",
+      exp: 4102444800,
+      iss: "https://proj.supabase.co/auth/v1",
+    }),
+  })
+  const seenCookies = []
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/token?grant_type=refresh_token")) {
+      return new Response(
+        JSON.stringify({
+          access_token: "new-access",
+          refresh_token: "new-refresh",
+          expires_in: 3600,
+          expires_at: 4102444800,
+          token_type: "bearer",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (u.includes("/model-catalog")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    if (u.includes("/stream/")) {
+      seenCookies.push(String(init.headers?.Cookie || init.headers?.cookie || ""))
+      return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const prev = process.env.ARENA_SUPABASE_ANON_KEY
+  process.env.ARENA_SUPABASE_ANON_KEY = "anon-key"
+  try {
+    const hooks = createArenaProviderHooks(
+      {},
+      { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+    )
+    const loader = await hooks.auth.loader(async () => ({
+      type: "api",
+      key: `arena-auth-prod-v1=${expiredSession}`,
+    }))
+    const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(resp.status, 200)
+    assert.ok(seenCookies.length >= 1)
+    assert.ok(seenCookies[0].includes("new-access") || seenCookies[0].includes("base64-"))
+    assert.ok(!seenCookies[0].includes(expiredSession))
+  } finally {
+    if (prev === undefined) delete process.env.ARENA_SUPABASE_ANON_KEY
+    else process.env.ARENA_SUPABASE_ANON_KEY = prev
+  }
+})
+
+test("25. Expired cookie session renews via arena.ai /api/me Set-Cookie (no anon key needed)", async () => {
+  const expired = makeFakeSessionToken({ expires_at: 1000 })
+  const fresh = makeFakeSessionToken({ expires_at: 4102444800, refresh_token: "rt_new_12345" })
+  const freshPairs = formatArenaAuthCookiePairs(fresh)
+  const persisted = []
+  const seenCookies = []
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/api/me")) {
+      const headers = new Headers({ "content-type": "application/json" })
+      for (const [k, v] of freshPairs) headers.append("set-cookie", `${k}=${v}; Path=/; Secure; HttpOnly`)
+      return new Response(JSON.stringify({ user: { email: "test@example.com" } }), { status: 200, headers })
+    }
+    if (u.includes("/model-catalog")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    if (u.includes("/stream/")) {
+      seenCookies.push(String(init.headers?.Cookie || init.headers?.cookie || ""))
+      return new Response('a0:"renewed ok"\nad:{"finishReason":"stop"}\n', {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const hooks = createArenaProviderHooks(
+    { client: { auth: { set: async (arg) => persisted.push(arg) } } },
+    { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${expired}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 200)
+  assert.equal(seenCookies.length, 1)
+  assert.ok(!seenCookies[0].includes(expired), "must not send the expired token")
+  assert.ok(seenCookies[0].includes(fresh), "must send the renewed token")
+  assert.equal(persisted.length, 1)
+  assert.equal(persisted[0].body.type, "api")
+})
+
+test("26. Image inputs are uploaded to arena.ai and attached to the evaluation payload", async () => {
+  const hits = []
+  let putCount = 0
+  const pngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks)
+    const text = raw.toString("utf8")
+    let json = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    hits.push({ url: req.url, method: req.method, body: json, bytes: raw.length })
+
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify([
+          {
+            arena: "text",
+            models: [
+              {
+                id: "uuid-vision",
+                publicName: "vision-model",
+                capabilities: { inputCapabilities: { text: true, image: true } },
+              },
+            ],
+          },
+        ]),
+      )
+      return
+    }
+    if (req.url === "/api/storage/generate-upload-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ uploadUrl: `${origin}/r2/upload`, key: "user/abc-image.png" }))
+      return
+    }
+    if (req.url === "/r2/upload" && req.method === "PUT") {
+      putCount += 1
+      res.writeHead(200)
+      res.end("")
+      return
+    }
+    if (req.url === "/api/storage/get-signed-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ url: `${origin}/signed/user/abc-image.png?X-Amz-Expires=3600` }))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"red"\n')
+    res.write('ad:{"finishReason":"stop","usage":{"promptTokens":12,"completionTokens":3}}\n')
+    res.end()
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const catalog = createModelCatalog({ origin })
+    const client = createArenaClient({
+      origin,
+      modelCatalog: catalog,
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resolveAuth = async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" })
+
+    const r1 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "What color is this image?" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } },
+            ],
+          },
+        ],
+      },
+      resolveAuth,
+    )
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].message.content, "red")
+    assert.deepEqual(j1.usage, { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 })
+
+    const createHit = hits.find((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHit, "create-evaluation was called")
+    assert.equal(createHit.body.userMessage.experimental_attachments.length, 1)
+    assert.deepEqual(createHit.body.userMessage.experimental_attachments[0], {
+      name: "user/abc-image.png",
+      contentType: "image/png",
+      url: `${origin}/signed/user/abc-image.png?X-Amz-Expires=3600`,
+    })
+    assert.ok(createHit.body.userMessage.content.includes("What color is this image?"))
+    assert.equal(putCount, 1)
+
+    // Image-only message must not send an empty prompt, and the cached image is not re-uploaded.
+    const r2 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } }],
+          },
+        ],
+      },
+      resolveAuth,
+    )
+    assert.equal(r2.status, 200)
+    const createHits = hits.filter((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHits.at(-1).body.userMessage.content.trim().length > 0)
+    assert.equal(putCount, 1)
+
+    // Streaming usage is emitted when stream_options.include_usage is requested.
+    const r3 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: "user", content: "Hi" }],
+      },
+      resolveAuth,
+    )
+    const sse = await r3.text()
+    assert.ok(sse.includes('"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}'))
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("27. Tool bridge keeps full descriptions, strengthens instructions, honors tool_choice none, and parses fenced JSON", async () => {
+  const captured = []
+  const longDescription = "Run JavaScript code. " + "Detail. ".repeat(120)
+  let reply = '<client_tool_call>\n```json\n{"name":"get_weather","arguments":{"city":"Tokyo"}}\n```\n</client_tool_call>'
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const text = Buffer.concat(chunks).toString("utf8")
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+      return
+    }
+    captured.push(JSON.parse(text))
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.end(`a0:${JSON.stringify(reply)}\nad:{"finishReason":"stop"}\n`)
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const catalog = createModelCatalog({ origin })
+    const client = createArenaClient({
+      origin,
+      modelCatalog: catalog,
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resolveAuth = async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" })
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: longDescription,
+          parameters: { type: "object", properties: { city: { type: "string" } } },
+        },
+      },
+    ]
+
+    const r1 = await client.handleOpenAIChat(
+      {
+        model: "test-model",
+        stream: false,
+        messages: [{ role: "user", content: "Weather?" }],
+        tools,
+        tool_choice: "auto",
+      },
+      resolveAuth,
+    )
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls")
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "get_weather")
+    assert.deepEqual(JSON.parse(j1.choices[0].message.tool_calls[0].function.arguments), {
+      city: "Tokyo",
+    })
+    const prompt1 = captured[0].userMessage.content
+    assert.ok(prompt1.includes("Detail. ".repeat(100)), "long description is preserved")
+    assert.ok(prompt1.includes("Never claim a listed tool is unavailable"))
+    assert.ok(prompt1.includes("<client_tool_call>"))
+
+    // tool_choice: "none" sends no tool section and passes the model output through as text.
+    reply = "Just text."
+    const r2 = await client.handleOpenAIChat(
+      {
+        model: "test-model",
+        stream: false,
+        messages: [{ role: "user", content: "No tools" }],
+        tools,
+        tool_choice: "none",
+      },
+      resolveAuth,
+    )
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].message.content, "Just text.")
+    assert.ok(!captured[1].userMessage.content.includes("<client_tools>"))
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("28. Tool-call aliases and Anthropic usage from ad: finish metadata", async () => {
+  const splitter = createToolCallSplitter(["get_weather"])
+  const emitted = splitter.push(
+    'Thinking... <tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call> done',
+  )
+  const call = emitted.find((e) => e.type === "tool_call")
+  assert.ok(call)
+  assert.equal(call.call.name, "get_weather")
+  assert.deepEqual(call.call.arguments, { city: "Paris" })
+  const text = emitted.filter((e) => e.type === "text").map((e) => e.text).join("")
+  assert.equal(text, "Thinking...  done")
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"Hi"\n')
+    res.write('ad:{"finishReason":"stop","usage":{"promptTokens":21,"completionTokens":4}}\n')
+    res.end()
+  })
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleAnthropicMessages(
+      { model: "test-model", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    const json = await resp.json()
+    assert.deepEqual(json.usage, { input_tokens: 21, output_tokens: 4 })
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("29. Oversized prompts are trimmed to arena.ai's 120000-character limit and dropped-message images are not uploaded", async () => {
+  const hits = []
+  const pngA =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+  const pngB =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks)
+    const text = raw.toString("utf8")
+    let json = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    hits.push({ url: req.url, method: req.method, body: json })
+
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify([
+          {
+            arena: "text",
+            models: [
+              {
+                id: "uuid-vision",
+                publicName: "vision-model",
+                capabilities: { inputCapabilities: { text: true, image: true } },
+              },
+            ],
+          },
+        ]),
+      )
+      return
+    }
+    if (req.url === "/api/storage/generate-upload-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ uploadUrl: `${origin}/r2/upload`, key: "user/uploaded-image.png" }))
+      return
+    }
+    if (req.method === "PUT") {
+      res.writeHead(200)
+      res.end("")
+      return
+    }
+    if (req.url === "/api/storage/get-signed-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ url: `${origin}/signed/user/uploaded-image.png?X-Amz-Expires=3600` }))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"ok"\n')
+    res.write('ad:{"finishReason":"stop"}\n')
+    res.end()
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          { role: "system", content: "S".repeat(80000) },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "old question " + "A".repeat(50000) },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngA}` } },
+            ],
+          },
+          { role: "assistant", content: "B".repeat(50000) },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "latest question" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngB}` } },
+            ],
+          },
+        ],
+      },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(resp.status, 200)
+    const createHit = hits.find((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHit, "create-evaluation was called")
+    const content = createHit.body.userMessage.content
+    assert.ok(content.length <= 120000, `prompt length ${content.length} exceeds 120000`)
+    assert.ok(content.startsWith("[System Instructions]\nSSSS"))
+    assert.ok(content.includes("latest question"))
+    assert.ok(content.includes("omitted to fit arena.ai's 120000-character message limit"))
+    assert.ok(!content.includes("old question"))
+    assert.equal(createHit.body.userMessage.experimental_attachments.length, 1)
+    assert.equal(hits.filter((h) => h.url === "/api/storage/generate-upload-url").length, 1)
+    assert.equal(hits.filter((h) => h.url === "/api/storage/get-signed-url").length, 1)
+    assert.equal(hits.filter((h) => h.method === "PUT").length, 1)
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("30. 'Invalid user message content' explains arena.ai's 120000-character message limit", () => {
+  const out = explainArenaError(
+    { status: 400, type: "api_error", message: '{"error":"Invalid user message content"}' },
+    { id: "vision-model" },
+  )
+  assert.equal(out.status, 400)
+  assert.equal(out.type, "invalid_request_error")
+  assert.ok(out.message.includes("120000"))
+})
+
+test("31. 429 responses surface arena.ai's Retry-After wait time", async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url.startsWith("/nextjs-api/model-catalog")) {
+      res.writeHead(200, { "content-type": "application/json" })
+      return res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+    }
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "600" })
+    res.end('{"error":"Too Many Requests","message":"Too Many Requests"}')
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleOpenAIChat(
+      { model: "test-model", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(resp.status, 429)
+    assert.equal(resp.headers.get("retry-after"), "600")
+    const json = await resp.json()
+    assert.match(json.error.message, /约 10 分钟/)
+    assert.match(json.error.message, /about 10 minute/)
+  } finally {
+    srv.close()
+  }
+})
+
+test("32. Cookie sessions refresh during the 5-minute lead while still valid, and persist expires", async () => {
+  const soon = makeFakeSessionToken({ expires_at: Math.floor(Date.now() / 1000) + 240 })
+  const fresh = makeFakeSessionToken({ expires_at: 4102444800, refresh_token: "rt_new_12345" })
+  const freshPairs = formatArenaAuthCookiePairs(fresh)
+  const persisted = []
+  const seenCookies = []
+  let meCalls = 0
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/api/me")) {
+      meCalls++
+      const headers = new Headers({ "content-type": "application/json" })
+      for (const [k, v] of freshPairs) headers.append("set-cookie", `${k}=${v}; Path=/; Secure; HttpOnly`)
+      return new Response(JSON.stringify({ user: { email: "test@example.com" } }), { status: 200, headers })
+    }
+    if (u.includes("/model-catalog")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    if (u.includes("/stream/")) {
+      seenCookies.push(String(init.headers?.Cookie || init.headers?.cookie || ""))
+      return new Response('a0:"renewed ok"\nad:{"finishReason":"stop"}\n', {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const hooks = createArenaProviderHooks(
+    { client: { auth: { set: async (arg) => persisted.push(arg) } } },
+    { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${soon}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 200)
+  assert.equal(meCalls, 1)
+  assert.ok(!seenCookies[0].includes(soon), "must not send the soon-to-expire token")
+  assert.ok(seenCookies[0].includes(fresh), "must send the renewed token")
+  assert.equal(persisted.length, 1)
+  assert.equal(persisted[0].body.type, "api")
+  assert.ok(persisted[0].body.expires > Date.now(), "persisted API auth must expose expires for scheduled refresh")
+})
+
+test("33. Expired cookie uses direct refresh_token exchange when Supabase anon key is configured", async () => {
+  const expired = makeFakeSessionToken({ expires_at: 1000 })
+  const fresh = makeFakeSessionToken({ expires_at: 4102444800 })
+  let refreshCalls = 0
+  let serverCalls = 0
+  const authClient = {
+    async refreshSession(args) {
+      refreshCalls++
+      assert.equal(args.supabaseAnonKey, "public-anon-key")
+      assert.equal(args.token, expired)
+      return { token: fresh, expiresAt: 4102444800 * 1000, accountId: "acc-1" }
+    },
+    async refreshViaArenaServer() {
+      serverCalls++
+      return null
+    },
+  }
+  const fakeFetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/model-catalog") || u.includes("/models")) {
+      return new Response(JSON.stringify([{ arena: "text", models: [{ id: "m1", publicName: "m" }] }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response('a0:"renewed"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const hooks = createArenaProviderHooks(
+    {
+      magpie: { option: (_provider, key) => (key === "supabase_anon_key" ? "public-anon-key" : undefined) },
+    },
+    { authClient, fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+  const loader = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: `arena-auth-prod-v1=${expired}`,
+  }))
+  const resp = await loader.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(resp.status, 200)
+  const json = await resp.json()
+  assert.equal(json.choices[0].message.content, "renewed")
+  assert.equal(refreshCalls, 1)
+  assert.equal(serverCalls, 0)
+})
+
+test("34. Node-direct requests during Chromium cooldown still carry a minted reCAPTCHA token", async () => {
+  const token = makeFakeSessionToken()
+  let mintCalls = 0
+  let chromiumFetchCalls = 0
+  const directBodies = []
+  const fakeFetch = async (_url, init) => {
+    directBodies.push(JSON.parse(init.body))
+    return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const fakeChromium = {
+    async syncAuthCookies() {},
+    async mintRecaptchaV3Token() {
+      mintCalls += 1
+      return `tok-${mintCalls}`
+    },
+    async fetch() {
+      chromiumFetchCalls += 1
+      throw new Error("page reload ... Cloudflare challenge")
+    },
+  }
+  const client = createArenaClient({
+    origin: "https://arena.local",
+    modelCatalog: { resolveModel: async (m) => ({ id: m, upstreamId: m, modality: "chat" }) },
+    fetchImpl: fakeFetch,
+    getChromiumTransport: () => fakeChromium,
+    getTransportMode: () => "auto",
+  })
+  const auth = async () => ({ token, accountId: "acc" })
+
+  const r1 = await client.handleOpenAIChat(
+    { model: "m", stream: false, messages: [{ role: "user", content: "first" }] },
+    auth,
+  )
+  assert.equal(r1.status, 200)
+  await r1.json()
+
+  const r2 = await client.handleOpenAIChat(
+    { model: "m", stream: false, messages: [{ role: "user", content: "second" }] },
+    auth,
+  )
+  assert.equal(r2.status, 200)
+  await r2.json()
+
+  assert.equal(chromiumFetchCalls, 1)
+  assert.equal(directBodies.length, 2)
+  for (const body of directBodies) {
+    assert.ok(body.recaptchaV3Token, "node-direct fallback must never send an empty recaptchaV3Token")
+  }
+})
+
+test("35. Background profile defaults to trusted (reCAPTCHA score) with an isolated opt-out", () => {
+  assert.equal(resolveBackgroundProfile(undefined), defaultChromiumProfileDir())
+  assert.equal(resolveBackgroundProfile("trusted"), defaultChromiumProfileDir())
+  assert.equal(resolveBackgroundProfile("ISOLATED"), defaultHeadlessProfileDir())
+  assert.equal(resolveBackgroundProfile("fresh"), defaultHeadlessProfileDir())
 })

@@ -1,5 +1,8 @@
 import {
+  ARENA_AUTH_COOKIE,
+  ARENA_DIRECT_URL,
   ARENA_ORIGIN,
+  combineSplitArenaCookies,
   createArenaAuthClient,
   decodeArenaAuthSessionToken,
   extractAccountId,
@@ -11,7 +14,10 @@ import {
 import { createArenaClient } from "./arena-client.mjs"
 import { createModelCatalog, toMagpieModelsMap } from "./arena-models.mjs"
 import {
+  ArenaChromiumTransport,
   chromiumAvailable,
+  defaultChromiumProfileDir,
+  defaultHeadlessProfileDir,
   getSharedChromiumTransport,
   interactiveBrowserLogin,
 } from "./chromium-fetch.mjs"
@@ -19,6 +25,17 @@ import {
 export const PROVIDER_ID = "arena"
 const REFRESH_LEAD_MS = 5 * 60 * 1000
 const EXPIRY_SKEW_MS = 30_000
+
+// reCAPTCHA v3 scores the browser profile at mint time. The dedicated isolated profile is
+// pristine (no browsing history / Google session) and arena.ai scores its tokens ~0, which
+// surfaces as "403 recaptcha validation failed". Default the background transport to the
+// trusted login profile so it mints tokens like the real browser. Set
+// ARENA_BACKGROUND_PROFILE=isolated (or the plugin option) to keep the old behaviour.
+export function resolveBackgroundProfile(raw) {
+  const v = String(raw ?? "").trim().toLowerCase()
+  if (v === "isolated" || v === "fresh" || v === "clean") return defaultHeadlessProfileDir()
+  return defaultChromiumProfileDir()
+}
 
 export function resolveTransportMode(raw) {
   if (raw === true) return "chromium"
@@ -87,7 +104,17 @@ export function createArenaProviderHooks(input = {}, options = {}) {
   const browserLoginImpl = options.interactiveBrowserLogin || interactiveBrowserLogin
   const getChromium =
     options.getChromiumTransport ||
-    (() => (chromiumAvailable() ? getSharedChromiumTransport({ origin }) : null))
+    (() =>
+      chromiumAvailable()
+        ? getSharedChromiumTransport({
+            origin,
+            // reCAPTCHA v3 scores the browser profile that mints the token. The isolated
+            // profile is brand new and scores ~0, so arena.ai rejects its tokens with 403
+            // recaptcha validation failed. The login profile has the user's real browsing
+            // history / Google session and mints tokens the same way the browser does.
+            profileDir: backgroundProfileDir(),
+          })
+        : null)
 
   const authClient = options.authClient || createArenaAuthClient({ fetchImpl, origin })
   const modelCatalog = options.modelCatalog || createModelCatalog({ fetchImpl, origin })
@@ -99,10 +126,77 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     return fallback
   }
 
+  const backgroundProfileDir = () =>
+    resolveBackgroundProfile(
+      process.env.ARENA_BACKGROUND_PROFILE ?? readOption("background_profile", "trusted"),
+    )
+
   const getTransportMode = () => {
     const envOverride = process.env.ARENA_TRANSPORT
     if (envOverride) return resolveTransportMode(envOverride)
     return resolveTransportMode(readOption("chromium_transport", false))
+  }
+
+  // Supabase anon key for refreshing cookie-only sessions via refresh_token.
+  // Optional: without it an expired cookie session reports a clear error instead of
+  // silently sending an expired access token.
+  const getSupabaseAnonKey = () => {
+    const env = String(process.env.ARENA_SUPABASE_ANON_KEY || "").trim()
+    if (env) return env
+    const fromOption = String(readOption("supabase_anon_key", "") || "").trim()
+    if (fromOption) return fromOption
+    return String(options?.supabaseAnonKey || "").trim()
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  const getBrowserReloginEnabled = () => {
+    const env = String(process.env.ARENA_BROWSER_REFRESH || "").trim().toLowerCase()
+    if (env === "1" || env === "true") return true
+    if (env === "0" || env === "false") return false
+    return readOption("browser_relogin", false) === true
+  }
+
+  /**
+   * Silent re-login using the dedicated browser-login profile: if a Google/other provider
+   * session is still alive there, loading arena.ai signs the user back in and writes a fresh
+   * arena-auth-prod-v1 cookie — exactly what the browser does. Best-effort and bounded.
+   */
+  async function refreshViaBrowserProfile({ signal } = {}) {
+    if (!getBrowserReloginEnabled() || origin !== ARENA_ORIGIN) return null
+    let transport = null
+    try {
+      transport = new ArenaChromiumTransport({ profileDir: defaultChromiumProfileDir(), headless: true })
+      await transport.fetch(ARENA_DIRECT_URL, { method: "GET", signal })
+      const cdp = await transport.ensureStarted({ signal })
+      const deadline = Date.now() + 15000
+      while (Date.now() < deadline) {
+        if (signal?.aborted) return null
+        const { cookies } = await cdp
+          .send("Network.getCookies", { urls: [origin] })
+          .catch(() => ({ cookies: [] }))
+        const authCookies = (cookies || []).filter(
+          (c) => c.name === ARENA_AUTH_COOKIE || c.name.startsWith(`${ARENA_AUTH_COOKIE}.`),
+        )
+        if (authCookies.length) {
+          const { token, extraCookies } = combineSplitArenaCookies(authCookies)
+          if (token && !isTruncatedArenaAuthToken(token)) {
+            return {
+              token,
+              expiresAt: extractAuthExpiryMs(token) || Date.now() + 55 * 60 * 1000,
+              accountId: extractAccountId(token),
+              extraCookies,
+            }
+          }
+        }
+        await sleep(500)
+      }
+    } catch {
+      return null
+    } finally {
+      transport?.close()
+    }
+    return null
   }
 
   const getToolBridgeEnabled = () => readOption("tool_bridge", true) !== false
@@ -159,6 +253,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
               ...(cred.password ? { password: cred.password } : {}),
               extraCookies: refreshed.extraCookies || cred.extraCookies || {},
             }),
+            expires: refreshed.expiresAt,
           },
         })
       }
@@ -175,13 +270,52 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     }
 
     const task = (async () => {
-      const refreshed = await authClient.refreshSession({
-        token: cred.token,
-        email: cred.email,
-        password: cred.password,
-        extraCookies: cred.extraCookies,
-        signal,
-      })
+      let refreshed = null
+      const anonKey = getSupabaseAnonKey()
+      const session = decodeArenaAuthSessionToken(cred.token)
+
+      // Browser-equivalent path: exchange the refresh_token directly with Supabase.
+      // Unlike arena.ai's server-side Set-Cookie rotation, this still works after the
+      // access_token has expired, as long as the refresh_token itself is valid.
+      if (anonKey && session?.refresh_token) {
+        refreshed = await authClient
+          .refreshSession({
+            token: cred.token,
+            email: cred.email,
+            password: cred.password,
+            extraCookies: cred.extraCookies,
+            supabaseAnonKey: anonKey,
+            signal,
+          })
+          .catch(() => null)
+      }
+
+      // Fallback: arena.ai's Next.js server rotates the cookie when the access_token is
+      // still valid and returns fresh arena-auth-prod-v1 chunks in Set-Cookie.
+      if (!refreshed?.token && cred.authType === "api" && !(cred.email && cred.password)) {
+        refreshed = await authClient
+          .refreshViaArenaServer({
+            token: cred.token,
+            extraCookies: cred.extraCookies,
+            signal,
+          })
+          .catch(() => null)
+      }
+      if (!refreshed?.token) {
+        refreshed = await authClient.refreshSession({
+          token: cred.token,
+          email: cred.email,
+          password: cred.password,
+          extraCookies: cred.extraCookies,
+          supabaseAnonKey: anonKey,
+          signal,
+        })
+      }
+      // Last resort: silently re-open arena.ai in the dedicated browser-login profile.
+      // If a Google/provider session is still alive there, this yields a fresh cookie.
+      if (!refreshed?.token && cred.authType === "api") {
+        refreshed = await refreshViaBrowserProfile({ signal })
+      }
       if (!refreshed?.token) return null
       memRotated.set(lockKey, refreshed)
       await persistRefreshedAuth(cred, refreshed)
@@ -192,6 +326,58 @@ export function createArenaProviderHooks(input = {}, options = {}) {
 
     inflightRefresh.set(lockKey, task)
     return task
+  }
+
+  const refreshTimers = new Map()
+
+  function authFromRefreshedCredential(cred, refreshed) {
+    if (cred.authType === "oauth") {
+      return {
+        type: "oauth",
+        access: refreshed.token,
+        refresh: cred.rawRefresh || refreshed.token,
+        expires: refreshed.expiresAt,
+        ...(refreshed.accountId ? { accountId: refreshed.accountId } : {}),
+      }
+    }
+    return {
+      type: "api",
+      key: JSON.stringify({
+        token: refreshed.token,
+        ...(cred.email ? { email: cred.email } : {}),
+        ...(cred.password ? { password: cred.password } : {}),
+        extraCookies: refreshed.extraCookies || cred.extraCookies || {},
+      }),
+      expires: refreshed.expiresAt,
+    }
+  }
+
+  function scheduleProactiveRefresh(auth) {
+    const cred = extractCredentialFromAuth(auth)
+    if (!cred) return
+    const expiresAt = Number(cred.expiresAt) || 0
+    if (!expiresAt || expiresAt <= Date.now()) return
+    const lockKey = `${cred.authType}:${cred.accountId || cred.email || cred.token.slice(0, 24)}`
+    const previous = refreshTimers.get(lockKey)
+    if (previous && previous.expiresAt === expiresAt) return
+    if (previous) {
+      clearTimeout(previous.timer)
+      refreshTimers.delete(lockKey)
+    }
+    const delayMs = Math.min(Math.max(0, expiresAt - REFRESH_LEAD_MS - Date.now()), 2_147_483_647)
+    const timer = setTimeout(async () => {
+      refreshTimers.delete(lockKey)
+      try {
+        const refreshed = await refreshCredential(cred, {})
+        if (refreshed?.token) {
+          scheduleProactiveRefresh(authFromRefreshedCredential(cred, refreshed))
+        }
+      } catch {
+        // Best-effort; the next request still surfaces a clear auth error.
+      }
+    }, delayMs)
+    timer.unref?.()
+    refreshTimers.set(lockKey, { timer, expiresAt })
   }
 
   async function resolveTokenFromAuth(auth, { forceRefresh = false, signal } = {}) {
@@ -211,23 +397,39 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     const activeExtra = cached?.extraCookies || cred.extraCookies
     const activeAccount = cached?.accountId || cred.accountId
 
+    // Refresh while the current cookie is still valid: arena.ai's server-side rotation
+    // (GET /api/me) no longer returns fresh chunks once the session has expired.
+    const refreshLeadMs = Math.max(EXPIRY_SKEW_MS, REFRESH_LEAD_MS)
     const needsRefresh =
       forceRefresh ||
       !activeToken ||
-      (activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires)
+      (activeExpires > 0 && Date.now() + refreshLeadMs >= activeExpires)
 
-    if (needsRefresh && (cred.email && cred.password || decodeArenaAuthSessionToken(activeToken)?.refresh_token)) {
-      const refreshed = await refreshCredential(
-        { ...cred, token: activeToken, extraCookies: activeExtra },
-        { signal },
+    if (needsRefresh) {
+      const canRefresh = Boolean(
+        (cred.email && cred.password) || decodeArenaAuthSessionToken(activeToken)?.refresh_token,
       )
-      if (refreshed?.token) {
-        return {
-          token: refreshed.token,
-          expiresAt: refreshed.expiresAt,
-          accountId: refreshed.accountId || activeAccount,
-          extraCookies: refreshed.extraCookies || activeExtra,
+      if (canRefresh) {
+        const refreshed = await refreshCredential(
+          { ...cred, token: activeToken, extraCookies: activeExtra },
+          { signal },
+        )
+        if (refreshed?.token) {
+          return {
+            token: refreshed.token,
+            expiresAt: refreshed.expiresAt,
+            accountId: refreshed.accountId || activeAccount,
+            extraCookies: refreshed.extraCookies || activeExtra,
+          }
         }
+      }
+      // Never silently send an expired token: surface a clear, actionable error.
+      if (activeToken && activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires) {
+        throw new Error(
+          cred.authType === "api"
+            ? "Arena cookie session expired and could not be renewed. Paste a fresh arena-auth-prod-v1 cookie, or set the plugin's Supabase Anon Key option (or ARENA_SUPABASE_ANON_KEY) to enable direct refresh_token renewal."
+            : "Arena session expired and could not be refreshed. Sign in again via Browser Login or Email/Password.",
+        )
       }
     }
 
@@ -273,7 +475,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           type: "boolean",
           default: true,
           label: "工具调用桥接 (Tool Bridge)",
-          description: "通过 <client_tool_call> 流式桥接 OpenAI/Anthropic 工具调用（供 Claude Code / OpenCode 使用）。",
+          description: "通过 <client_tool_call> 流式桥接 OpenAI/Anthropic 工具调用（含 Magpie 转换后的 Codex custom/namespace 工具）。",
         },
         {
           key: "battle_free",
@@ -296,6 +498,27 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           default: false,
           label: "强制 Chromium 传输层",
           description: "开启后强制走内置后台 Chromium 传输；关闭时自动优先 Chromium、无浏览器时回落直连。",
+        },
+        {
+          key: "background_profile",
+          type: "string",
+          default: "trusted",
+          label: "后台浏览器资料（验证码）",
+          description: "reCAPTCHA v3 会给签发 token 的浏览器资料打分。默认用已登录的可信资料签发，避免 arena.ai 返回 403 recaptcha validation failed；改为 isolated 则使用全新隔离资料（分数低，可能 403）。也可通过 ARENA_BACKGROUND_PROFILE=isolated 设置。",
+        },
+        {
+          key: "supabase_anon_key",
+          type: "string",
+          default: "",
+          label: "Supabase Anon Key（可选）",
+          description: "arena.ai 的公开 Supabase anon key。填写后即使 access_token 已过期，也能直接用 cookie 内的 refresh_token 向 Supabase 换取新会话（等同浏览器的续期逻辑）。也可通过 ARENA_SUPABASE_ANON_KEY 环境变量提供。",
+        },
+        {
+          key: "browser_relogin",
+          type: "boolean",
+          default: false,
+          label: "到期时静默浏览器重登（实验）",
+          description: "所有刷新路径都失败时，用专用浏览器资料静默打开 arena.ai，尝试借助仍有效的 Google/第三方登录态重新签发会话。需要浏览器资料里保留该登录态。",
         },
       ],
 
@@ -425,6 +648,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       async loader(getAuth) {
         const auth = await getAuth().catch(() => undefined)
         if (!auth) return {}
+        scheduleProactiveRefresh(auth)
 
         const resolveAuth = async ({ forceRefresh = false, signal } = {}) => {
           const latestAuth = (await getAuth().catch(() => undefined)) || auth

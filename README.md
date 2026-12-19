@@ -44,6 +44,15 @@ npx arena-bridge-api
 npm test
 ```
 
+## Author
+
+Made with ❤️ by **DaBin**. Questions, bug reports and ideas are all welcome — say hi anytime, or [open an issue](https://github.com/DaBinBinah/arena-ai-bridge/issues).
+
+- GitHub: [@DaBinBinah](https://github.com/DaBinBinah)
+- X (Twitter): [@yedabinbinah](https://x.com/yedabinbinah)
+
+作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/DaBinBinah/arena-ai-bridge/issues)。
+
 ## License
 
 MIT

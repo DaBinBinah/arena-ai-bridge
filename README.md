@@ -11,7 +11,7 @@
 - **三种登录方式**：
   1. **浏览器一键登录（推荐）**：拉起独立窗口支持 Google / GitHub / 邮箱登录，自动捕获并合并 `arena-auth-prod-v1.0/.1` 分片 Cookie。
   2. **邮箱 + 密码直登**：调用 `POST /nextjs-api/sign-in/email`，支持 `auth.refresh` 与 401 自动续期。
-  3. **手动粘贴 Cookie / Token**：支持整段 `Cookie` 头、`.0/.1` 分片、Cookie-Editor JSON、DevTools Cookies 表格（`名称<TAB>值`）自动合并，自动拦截残缺单片。Cookie 会话的 access_token 约 1 小时过期；插件会在到期前 5 分钟主动续期（请求触发 + 后台定时器），请求 arena.ai 服务端旋转并保存新的 `arena-auth-prod-v1.0/.1` 分片。如果配置了 arena 的公开 Supabase Anon Key（插件选项 `supabase_anon_key` 或环境变量 `ARENA_SUPABASE_ANON_KEY`），即使 access_token 已过期，也会优先直接用 cookie 里的 `refresh_token` 向 Supabase 换取新会话，和浏览器的续期逻辑一致；没有 Anon Key 时 Supabase 会拒绝刷新请求（`Invalid API key`），只能走服务端旋转或重新登录。
+  3. **手动粘贴 Cookie / Token**：支持整段 `Cookie` 头、`.0/.1` 分片、Cookie-Editor JSON、DevTools Cookies 表格（`名称<TAB>值`）自动合并，自动拦截残缺单片。Cookie 会话的 access_token 约 1 小时过期；插件会在到期前 5 分钟主动续期（请求触发 + 后台定时器），请求 arena.ai 服务端旋转并保存新的 `arena-auth-prod-v1.0/.1` 分片。如果配置了 arena 的公开 Supabase Anon Key（插件选项 `supabase_anon_key` 或环境变量 `ARENA_SUPABASE_ANON_KEY`），即使 access_token 已过期，也会优先直接用 cookie 里的 `refresh_token` 向 Supabase 换取新会话，和浏览器的续期逻辑一致；没有 Anon Key 时 Supabase 会拒绝刷新请求（`Invalid API key`），只能走服务端旋转或重新登录。刷新链为：Supabase refresh_token → arena.ai Set-Cookie 旋转 → 邮箱密码登录 →（可选）`browser_relogin` 静默浏览器重登。浏览器重登会复用专用浏览器资料里的 Google/第三方登录态，失败不会阻塞请求。
 - **全量实时模型目录**：动态拉取 `https://arena.ai/nextjs-api/model-catalog`（text / code / image / search / video / document 分区）。
 - **Battle-Free UUIDv7**：移植 Arena 的 `seedrandom` (ARC4) 寻址算法，默认寻找连续 80 轮不触发 `direct-battle` 盲测的会话 ID。
 - **完整流式协议解析**：支持 `ag:`（思考）、`a0:`（正文）、`a2:/ak:`（图片/视频）、`ac:`（引用来源）、`a3:`（首事件错误直接映射 HTTP 401/429/503，方便 Magpie 路由回落），并解析 `ad:` 结束事件中的 token 用量回填 OpenAI / Anthropic `usage`（支持 `stream_options.include_usage`）。

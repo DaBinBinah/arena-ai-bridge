@@ -1,5 +1,8 @@
 import {
+  ARENA_AUTH_COOKIE,
+  ARENA_DIRECT_URL,
   ARENA_ORIGIN,
+  combineSplitArenaCookies,
   createArenaAuthClient,
   decodeArenaAuthSessionToken,
   extractAccountId,
@@ -11,7 +14,9 @@ import {
 import { createArenaClient } from "./arena-client.mjs"
 import { createModelCatalog, toMagpieModelsMap } from "./arena-models.mjs"
 import {
+  ArenaChromiumTransport,
   chromiumAvailable,
+  defaultChromiumProfileDir,
   getSharedChromiumTransport,
   interactiveBrowserLogin,
 } from "./chromium-fetch.mjs"
@@ -114,6 +119,57 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     const fromOption = String(readOption("supabase_anon_key", "") || "").trim()
     if (fromOption) return fromOption
     return String(options?.supabaseAnonKey || "").trim()
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  const getBrowserReloginEnabled = () => {
+    const env = String(process.env.ARENA_BROWSER_REFRESH || "").trim().toLowerCase()
+    if (env === "1" || env === "true") return true
+    if (env === "0" || env === "false") return false
+    return readOption("browser_relogin", false) === true
+  }
+
+  /**
+   * Silent re-login using the dedicated browser-login profile: if a Google/other provider
+   * session is still alive there, loading arena.ai signs the user back in and writes a fresh
+   * arena-auth-prod-v1 cookie — exactly what the browser does. Best-effort and bounded.
+   */
+  async function refreshViaBrowserProfile({ signal } = {}) {
+    if (!getBrowserReloginEnabled() || origin !== ARENA_ORIGIN) return null
+    let transport = null
+    try {
+      transport = new ArenaChromiumTransport({ profileDir: defaultChromiumProfileDir(), headless: true })
+      await transport.fetch(ARENA_DIRECT_URL, { method: "GET", signal })
+      const cdp = await transport.ensureStarted({ signal })
+      const deadline = Date.now() + 15000
+      while (Date.now() < deadline) {
+        if (signal?.aborted) return null
+        const { cookies } = await cdp
+          .send("Network.getCookies", { urls: [origin] })
+          .catch(() => ({ cookies: [] }))
+        const authCookies = (cookies || []).filter(
+          (c) => c.name === ARENA_AUTH_COOKIE || c.name.startsWith(`${ARENA_AUTH_COOKIE}.`),
+        )
+        if (authCookies.length) {
+          const { token, extraCookies } = combineSplitArenaCookies(authCookies)
+          if (token && !isTruncatedArenaAuthToken(token)) {
+            return {
+              token,
+              expiresAt: extractAuthExpiryMs(token) || Date.now() + 55 * 60 * 1000,
+              accountId: extractAccountId(token),
+              extraCookies,
+            }
+          }
+        }
+        await sleep(500)
+      }
+    } catch {
+      return null
+    } finally {
+      transport?.close()
+    }
+    return null
   }
 
   const getToolBridgeEnabled = () => readOption("tool_bridge", true) !== false
@@ -227,6 +283,11 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           supabaseAnonKey: anonKey,
           signal,
         })
+      }
+      // Last resort: silently re-open arena.ai in the dedicated browser-login profile.
+      // If a Google/provider session is still alive there, this yields a fresh cookie.
+      if (!refreshed?.token && cred.authType === "api") {
+        refreshed = await refreshViaBrowserProfile({ signal })
       }
       if (!refreshed?.token) return null
       memRotated.set(lockKey, refreshed)
@@ -417,6 +478,13 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           default: "",
           label: "Supabase Anon Key（可选）",
           description: "arena.ai 的公开 Supabase anon key。填写后即使 access_token 已过期，也能直接用 cookie 内的 refresh_token 向 Supabase 换取新会话（等同浏览器的续期逻辑）。也可通过 ARENA_SUPABASE_ANON_KEY 环境变量提供。",
+        },
+        {
+          key: "browser_relogin",
+          type: "boolean",
+          default: false,
+          label: "到期时静默浏览器重登（实验）",
+          description: "所有刷新路径都失败时，用专用浏览器资料静默打开 arena.ai，尝试借助仍有效的 Google/第三方登录态重新签发会话。需要浏览器资料里保留该登录态。",
         },
       ],
 

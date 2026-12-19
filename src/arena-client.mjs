@@ -22,6 +22,10 @@ const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 const MAX_TOTAL_ATTACHMENT_BYTES = 40 * 1024 * 1024
 const ATTACHMENT_SIGNED_URL_TTL_MS = 30 * 60 * 1000
 const MAX_ATTACHMENT_CACHE = 64
+// arena.ai rejects userMessage.content longer than this with 400 "Invalid user message content"
+const MAX_USER_MESSAGE_CHARS = 120000
+const PROMPT_TAIL_RESERVE_CHARS = 1500
+const MAX_ATTACHMENT_FAILURE_NOTES = 5
 const IMAGE_EXTENSIONS = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -163,42 +167,162 @@ function serializeOpenAIMessage(msg) {
   return parts.join("\n")
 }
 
-function buildFullPrompt({ systemText, messages, toolSection }) {
-  const chunks = []
-  const combinedSystem = [systemText, toolSection].filter(Boolean).join("\n\n").trim()
-  if (combinedSystem) {
-    chunks.push(`[System Instructions]\n${combinedSystem}`)
-  }
-
-  const nonSystem = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
-  if (nonSystem.length === 1 && nonSystem[0].role === "user") {
-    const body = serializeOpenAIMessage(nonSystem[0])
-    if (body) chunks.push(body)
-    return chunks.join("\n\n")
-  }
-
-  for (const m of nonSystem) {
-    const label = m.role === "assistant" ? "Assistant" : m.role === "tool" ? "Tool Result" : "User"
-    const body = serializeOpenAIMessage(m)
-    if (body) chunks.push(`${label}: ${body}`)
-  }
-  return chunks.join("\n\n")
+function clampPromptText(text, maxChars) {
+  const s = String(text || "")
+  if (maxChars <= 0) return ""
+  if (s.length <= maxChars) return s
+  const marker = `\n[... middle truncated: ${s.length} characters reduced to fit arena.ai's ${MAX_USER_MESSAGE_CHARS}-character limit ...]\n`
+  if (maxChars <= marker.length + 40) return s.slice(0, maxChars)
+  const keep = maxChars - marker.length
+  const head = Math.ceil(keep * 0.7)
+  const tail = keep - head
+  return s.slice(0, head) + marker + (tail > 0 ? s.slice(-tail) : "")
 }
 
-function buildFollowUpPrompt(messages) {
+function buildFullPromptPlan({ systemText, messages, toolSection, maxChars = MAX_USER_MESSAGE_CHARS }) {
   const nonSystem = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
-  if (nonSystem.length === 0) return ""
+  const combinedSystem = [systemText, toolSection].filter(Boolean).join("\n\n").trim()
+  const systemBlock = combinedSystem ? `[System Instructions]\n${combinedSystem}` : ""
+  if (systemBlock.length >= maxChars) {
+    return {
+      prompt: clampPromptText(systemBlock, maxChars),
+      includedMessages: [],
+      omittedMessages: nonSystem.length,
+      truncated: true,
+    }
+  }
+
+  const singleUser = nonSystem.length === 1 && nonSystem[0].role === "user"
+  const entries = []
+  for (const m of nonSystem) {
+    const body = serializeOpenAIMessage(m)
+    const label = m.role === "assistant" ? "Assistant" : m.role === "tool" ? "Tool Result" : "User"
+    // Keep image-only messages in the plan so their attachments are still collected.
+    entries.push({ message: m, text: body ? (singleUser ? body : `${label}: ${body}`) : "" })
+  }
+  if (entries.length === 0) {
+    return { prompt: systemBlock, includedMessages: [], omittedMessages: 0, truncated: false }
+  }
+
+  const sep = "\n\n"
+  const baseLen = systemBlock ? systemBlock.length + sep.length : 0
+  const budget = maxChars - baseLen
+  if (singleUser) {
+    let text = entries[0].text
+    let truncated = false
+    if (text.length > budget) {
+      text = clampPromptText(text, budget)
+      truncated = true
+    }
+    return {
+      prompt: [systemBlock, text].filter(Boolean).join(sep),
+      includedMessages: [entries[0].message],
+      omittedMessages: 0,
+      truncated,
+    }
+  }
+
+  const noteReserve = 200
+  const available = budget - noteReserve
+  const included = []
+  let used = 0
+  let omittedCount = 0
+  let omittedChars = 0
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    const cost = e.text.length + (included.length > 0 ? sep.length : 0)
+    if (used + cost <= available) {
+      included.unshift(e)
+      used += cost
+    } else {
+      omittedCount++
+      omittedChars += e.text.length
+    }
+  }
+
+  let firstUserEntry = null
+  if (omittedCount > 0) {
+    const candidate = entries.find((e) => e.message.role === "user")
+    if (candidate && !included.some((e) => e.message === candidate.message)) {
+      const cost = candidate.text.length + sep.length * 2
+      if (used + cost <= available) {
+        firstUserEntry = candidate
+        used += cost
+        omittedCount--
+        omittedChars -= candidate.text.length
+      }
+    }
+  }
+
+  let omittedNote =
+    omittedCount > 0
+      ? `[... ${omittedCount} earlier message(s), ${omittedChars} characters, omitted to fit arena.ai's ${MAX_USER_MESSAGE_CHARS}-character message limit ...]`
+      : ""
+  if (included.length === 0) {
+    const last = entries[entries.length - 1]
+    const room = Math.max(0, budget - (omittedNote ? omittedNote.length + sep.length : 0))
+    return {
+      prompt: [systemBlock, clampPromptText(last.text, room), omittedNote].filter(Boolean).join(sep).slice(0, maxChars),
+      includedMessages: [last.message],
+      omittedMessages: entries.length - 1,
+      truncated: true,
+    }
+  }
+
+  const build = () => {
+    const parts = []
+    if (systemBlock) parts.push(systemBlock)
+    if (firstUserEntry) parts.push(firstUserEntry.text)
+    if (omittedNote) parts.push(omittedNote)
+    parts.push(...included.map((e) => e.text).filter(Boolean))
+    return parts.join(sep)
+  }
+  let prompt = build()
+  let clamped = false
+  while (prompt.length > maxChars && included.length > 1) {
+    const dropped = included.shift()
+    omittedCount++
+    omittedChars += dropped.text.length
+    omittedNote = `[... ${omittedCount} earlier message(s), ${omittedChars} characters, omitted to fit arena.ai's ${MAX_USER_MESSAGE_CHARS}-character message limit ...]`
+    prompt = build()
+  }
+  if (prompt.length > maxChars) {
+    prompt = clampPromptText(prompt, maxChars)
+    clamped = true
+  }
+  const includedMessages = []
+  if (firstUserEntry) includedMessages.push(firstUserEntry.message)
+  includedMessages.push(...included.map((e) => e.message))
+  return {
+    prompt,
+    includedMessages,
+    omittedMessages: omittedCount,
+    truncated: omittedCount > 0 || clamped,
+  }
+}
+
+function buildFollowUpPromptPlan({ messages, maxChars = MAX_USER_MESSAGE_CHARS }) {
+  const nonSystem = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
+  if (nonSystem.length === 0) {
+    return { prompt: "", includedMessages: [], omittedMessages: 0, truncated: false }
+  }
   // Gather trailing user/tool messages since the last assistant message
   const trailing = []
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     if (nonSystem[i].role === "assistant") break
     trailing.unshift(nonSystem[i])
   }
-  if (trailing.length === 0) return serializeOpenAIMessage(nonSystem[nonSystem.length - 1])
-  return trailing.map(serializeOpenAIMessage).filter(Boolean).join("\n\n")
+  const picked = trailing.length > 0 ? trailing : [nonSystem[nonSystem.length - 1]]
+  let prompt = picked.map(serializeOpenAIMessage).filter(Boolean).join("\n\n")
+  let truncated = false
+  if (prompt.length > maxChars) {
+    prompt = clampPromptText(prompt, maxChars)
+    truncated = true
+  }
+  return { prompt, includedMessages: picked, omittedMessages: 0, truncated }
 }
 
-function errorJsonResponse({ status, type, message, protocol = "openai" }) {
+function errorJsonResponse({ status, type, message, protocol = "openai", headers }) {
   const safeMsg = redactSecrets(message || "Arena upstream error")
   const body =
     protocol === "anthropic"
@@ -206,8 +330,18 @@ function errorJsonResponse({ status, type, message, protocol = "openai" }) {
       : { error: { message: safeMsg, type: type || "api_error", code: type || "api_error" } }
   return new Response(JSON.stringify(body), {
     status: status || 502,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...(headers || {}) },
   })
+}
+
+function makeArenaHttpError(pathname, resp, text) {
+  const err = new Error(
+    `arena.ai ${pathname} failed (${resp.status})${text ? `: ${text.slice(0, 160)}` : ""}`,
+  )
+  err.status = resp.status
+  const retryAfter = Number(resp.headers?.get?.("retry-after"))
+  err.retryAfterSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0
+  return err
 }
 
 function formatCitationsFooter(citations) {
@@ -274,11 +408,13 @@ export function createArenaClient({
     // browser) skip Chromium for a while so requests do not pay the page-load timeout each time.
     const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
     const chromium = useChromium ? getChromiumTransport?.() : null
+    // Keep a minted reCAPTCHA token so the direct-HTTP fallback can still send a valid request
+    // when the Chromium fetch itself fails (e.g. page reload) after minting.
+    let recaptchaToken = authState.recaptchaToken || ""
 
     if (chromium) {
       try {
         await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
-        let recaptchaToken = authState.recaptchaToken || ""
         if (!recaptchaToken || forceFreshRecaptcha) {
           recaptchaToken = await chromium.mintRecaptchaV3Token({
             force: forceFreshRecaptcha,
@@ -303,7 +439,7 @@ export function createArenaClient({
     }
 
     // Direct Node / Bun HTTP transport
-    const bodyPayload = { ...payload, recaptchaV3Token: authState.recaptchaToken || "" }
+    const bodyPayload = { ...payload, recaptchaV3Token: recaptchaToken }
     const headers = {
       Accept: "*/*",
       "Content-Type": "text/plain;charset=UTF-8",
@@ -355,9 +491,7 @@ export function createArenaClient({
         })
         if (!resp.ok) {
           const text = await resp.text().catch(() => "")
-          throw new Error(
-            `arena.ai ${pathname} failed (${resp.status})${text ? `: ${text.slice(0, 160)}` : ""}`,
-          )
+          throw makeArenaHttpError(pathname, resp, text)
         }
         return await resp.json()
       } catch (err) {
@@ -391,9 +525,7 @@ export function createArenaClient({
     }
     if (!resp.ok) {
       const text = await resp.text().catch(() => "")
-      throw new Error(
-        `arena.ai ${pathname} failed (${resp.status})${text ? `: ${text.slice(0, 160)}` : ""}`,
-      )
+      throw makeArenaHttpError(pathname, resp, text)
     }
     return await resp.json()
   }
@@ -492,6 +624,7 @@ export function createArenaClient({
     }
     const seen = new Set()
     const unique = []
+    let oversizedCount = 0
     for (const ref of imageRefs) {
       let approxBytes = 0
       if (ref.data) {
@@ -501,9 +634,7 @@ export function createArenaClient({
         if (comma !== -1) approxBytes = Math.floor((ref.url.length - comma - 1) * 3 / 4)
       }
       if (approxBytes > MAX_ATTACHMENT_BYTES) {
-        notes.push(
-          `[Image omitted: image is about ${(approxBytes / (1024 * 1024)).toFixed(1)} MB (arena.ai limit is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB)]`,
-        )
+        oversizedCount++
         continue
       }
       const source = ref.data ? `${ref.mimeType || ""}:${ref.data}` : String(ref.url || "")
@@ -512,6 +643,11 @@ export function createArenaClient({
       if (seen.has(key)) continue
       seen.add(key)
       unique.push(ref)
+    }
+    if (oversizedCount > 0) {
+      notes.push(
+        `[${oversizedCount} image(s) omitted: larger than arena.ai's ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB per-image limit]`,
+      )
     }
     const kept = unique.slice(-MAX_ATTACHMENTS)
     if (unique.length > kept.length) {
@@ -523,6 +659,8 @@ export function createArenaClient({
     const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
     const chromium = useChromium ? getChromiumTransport?.() : null
     let totalBytes = 0
+    let failureNotes = 0
+    let suppressedFailures = 0
     for (const ref of kept) {
       try {
         let approxBytes = 0
@@ -550,8 +688,26 @@ export function createArenaClient({
         totalBytes += img.bytes.length
         attachments.push(await uploadArenaImage(img, { authState, signal }))
       } catch (err) {
-        notes.push(`[Image omitted: ${redactSecrets(err?.message || String(err || "upload failed"))}]`)
+        const detail = redactSecrets(err?.message || String(err || "upload failed"))
+        if (err?.status === 429 || /\(429\)|rate limit|too many requests/i.test(detail)) {
+          const minutes = Number(err?.retryAfterSeconds) > 0 ? Math.ceil(err.retryAfterSeconds / 60) : 0
+          notes.push(
+            minutes > 0
+              ? `[Remaining image(s) omitted: arena.ai rate limit reached (retry in about ${minutes} min)]`
+              : "[Remaining image(s) omitted: arena.ai rate limit reached while uploading]",
+          )
+          break
+        }
+        if (failureNotes < MAX_ATTACHMENT_FAILURE_NOTES) {
+          failureNotes++
+          notes.push(`[Image omitted: ${detail}]`)
+        } else {
+          suppressedFailures++
+        }
       }
+    }
+    if (suppressedFailures > 0) {
+      notes.push(`[${suppressedFailures} more image(s) omitted: upload failed]`)
     }
     return { attachments, notes }
   }
@@ -608,11 +764,22 @@ export function createArenaClient({
       }
     }
 
-    const imageRefs = collectImageRefs(nonSystemMessages)
-    const hasImages = imageRefs.length > 0
-    const preparedAttachments = hasImages
-      ? await prepareAttachments(imageRefs, { authState, model, signal })
-      : { attachments: [], notes: [] }
+    const promptBudget = MAX_USER_MESSAGE_CHARS - PROMPT_TAIL_RESERVE_CHARS
+    const fullPlan = buildFullPromptPlan({
+      systemText,
+      messages: nonSystemMessages,
+      toolSection,
+      maxChars: promptBudget,
+    })
+    const followUpPlan = buildFollowUpPromptPlan({
+      messages: nonSystemMessages,
+      maxChars: promptBudget,
+    })
+    // Only upload images from messages that survived prompt trimming; a long agent
+    // history can carry hundreds of screenshots and each upload costs two API calls
+    // against arena.ai's 30-requests / 5-minute rate limit.
+    const fullImageRefs = collectImageRefs(fullPlan.includedMessages)
+    const followUpImageRefs = collectImageRefs(followUpPlan.includedMessages)
 
     const accountKey = authState.accountId || crypto.createHash("sha256").update(authState.token).digest("hex").slice(0, 12)
     const sessionKey = makeSessionKey({ accountKey, modelId: model.id, messages: nonSystemMessages })
@@ -621,9 +788,18 @@ export function createArenaClient({
       Boolean(existingSession) &&
       nonSystemMessages.length > existingSession.messageCount &&
       !toolBridgeOn && // Re-send full context when tool definitions may change between turns
-      !hasImages // Attachments belong to the current message; always resend the full context
+      followUpImageRefs.length === 0 // Attachments belong to the current message; always resend the full context
 
-    const buildAttempt = (freshIds = false) => {
+    const preparedByPlan = new Map()
+    const getPreparedAttachments = async (plan, imageRefs) => {
+      if (!imageRefs.length) return { attachments: [], notes: [] }
+      if (!preparedByPlan.has(plan)) {
+        preparedByPlan.set(plan, await prepareAttachments(imageRefs, { authState, model, signal }))
+      }
+      return preparedByPlan.get(plan)
+    }
+
+    const buildAttempt = async (freshIds = false) => {
       const useExisting = canReuseSession && !freshIds
       const convId = useExisting
         ? existingSession.sessionId
@@ -635,9 +811,12 @@ export function createArenaClient({
         ? `${baseOrigin}${POST_EVALUATION_PATH}/${convId}`
         : `${baseOrigin}${CREATE_EVALUATION_PATH}`
 
-      let prompt = useExisting
-        ? buildFollowUpPrompt(nonSystemMessages)
-        : buildFullPrompt({ systemText, messages: nonSystemMessages, toolSection })
+      const plan = useExisting ? followUpPlan : fullPlan
+      const preparedAttachments = await getPreparedAttachments(
+        plan,
+        useExisting ? followUpImageRefs : fullImageRefs,
+      )
+      let prompt = plan.prompt
       if (preparedAttachments.notes.length > 0) {
         const noteText = preparedAttachments.notes.join("\n")
         prompt = prompt ? `${prompt}\n\n${noteText}` : noteText
@@ -649,6 +828,9 @@ export function createArenaClient({
         const reminder =
           'Tool reminder: the <client_tools> listed in the system instructions are available in this session. To call a tool, emit <client_tool_call>{"name":"...","arguments":{...}}</client_tool_call>.'
         prompt = prompt ? `${prompt}\n\n${reminder}` : reminder
+      }
+      if (prompt.length > MAX_USER_MESSAGE_CHARS) {
+        prompt = clampPromptText(prompt, MAX_USER_MESSAGE_CHARS)
       }
 
       const payload = {
@@ -667,7 +849,7 @@ export function createArenaClient({
       return { url, payload, convId, useExisting }
     }
 
-    let attempt = buildAttempt(false)
+    let attempt = await buildAttempt(false)
     let retriedAuth = false
     let retriedRecaptcha = false
     let retriedPageReload = false
@@ -707,13 +889,13 @@ export function createArenaClient({
           const refreshed = await resolveAuth({ forceRefresh: true, signal }).catch(() => null)
           if (refreshed?.token) {
             authState = refreshed
-            attempt = buildAttempt(true)
+            attempt = await buildAttempt(true)
             continue
           }
         }
         if (resp.status === 403 && !retriedRecaptcha && text.toLowerCase().includes("recaptcha")) {
           retriedRecaptcha = true
-          attempt = buildAttempt(true)
+          attempt = await buildAttempt(true)
           continue
         }
         if (isCloudflareChallenge(resp.status, ct, text)) {
@@ -726,6 +908,7 @@ export function createArenaClient({
             }),
           }
         }
+        const retryAfterSeconds = Number(resp.headers.get("retry-after")) || 0
         const classified =
           resp.status === 429
             ? { status: 429, type: "rate_limit_error", message: text || "Arena rate limit exceeded (429)" }
@@ -734,7 +917,12 @@ export function createArenaClient({
               : resp.status === 503
                 ? { status: 503, type: "service_unavailable", message: text || "Arena model unavailable (503)" }
                 : { status: resp.status || 502, type: "api_error", message: text || `Arena error (${resp.status})` }
-        return { errorResponse: errorJsonResponse({ ...explainArenaError(classified, model), protocol }) }
+        const explained = explainArenaError(classified, model, { retryAfterSeconds })
+        const extraHeaders =
+          resp.status === 429 && retryAfterSeconds > 0
+            ? { "retry-after": String(Math.ceil(retryAfterSeconds)) }
+            : undefined
+        return { errorResponse: errorJsonResponse({ ...explained, protocol, headers: extraHeaders }) }
       }
 
       // Peek first meaningful event(s) so immediate `a3:` errors become real HTTP errors
@@ -765,7 +953,7 @@ export function createArenaClient({
           const refreshed = await resolveAuth({ forceRefresh: true, signal }).catch(() => null)
           if (refreshed?.token) {
             authState = refreshed
-            attempt = buildAttempt(true)
+            attempt = await buildAttempt(true)
             continue
           }
         }

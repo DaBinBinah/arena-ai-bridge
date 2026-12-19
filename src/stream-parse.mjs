@@ -86,7 +86,7 @@ function upstreamText(message) {
  * Rewrites arena.ai refusals that users mistake for plugin/API failures into a plain
  * bilingual explanation. `model` is the resolved catalog entry (may carry `premium`).
  */
-export function explainArenaError(classified, model) {
+export function explainArenaError(classified, model, { retryAfterSeconds = 0 } = {}) {
   if (!classified) return classified
   const detail = upstreamText(classified.message)
   const lower = detail.toLowerCase()
@@ -100,12 +100,24 @@ export function explainArenaError(classified, model) {
           ` / arena.ai does not let this account select ${id} right now (premium or temporarily withdrawn). This is not a plugin or API failure; pick another model.`
     return { status: 400, type: "permission_error", message: `${message} [arena.ai: ${detail}]` }
   }
+  if (lower.includes("invalid user message content")) {
+    return {
+      status: 400,
+      type: "invalid_request_error",
+      message:
+        "arena.ai 拒绝了这个请求：单条消息内容过长或为空（arena.ai 限制每条消息最多 120000 个字符）。插件会自动裁剪超长上下文；若仍出现请检查是否发送了超大文本或附件。" +
+        ` / arena.ai rejected the message content (a single message is capped at 120000 characters; the plugin trims oversized prompts automatically). [arena.ai: ${detail}]`,
+    }
+  }
   if (classified.status === 429) {
+    const waitMinutes = Number(retryAfterSeconds) > 0 ? Math.max(1, Math.ceil(Number(retryAfterSeconds) / 60)) : 0
+    const waitZh = waitMinutes > 0 ? `约 ${waitMinutes} 分钟` : "几分钟"
+    const waitEn = waitMinutes > 0 ? `about ${waitMinutes} minute(s)` : "a few minutes"
     return {
       ...classified,
       message:
-        "arena.ai 限流：请求太频繁或当前额度已用完，请稍等几分钟再试。这不是插件或接口故障。" +
-        ` / arena.ai rate limit: too many requests or quota used up; wait a few minutes and retry. [arena.ai: ${detail}]`,
+        `arena.ai 限流：请求太频繁或当前额度已用完，请等待${waitZh}再试。这不是插件或接口故障（图片上传和重试也会计入额度）。` +
+        ` / arena.ai rate limit: too many requests or quota used up; wait ${waitEn} and retry. Image uploads and retries count toward the same quota. [arena.ai: ${detail}]`,
     }
   }
   return classified

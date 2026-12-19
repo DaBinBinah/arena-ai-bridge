@@ -757,8 +757,10 @@ test("22. Auto transport falls back to direct HTTP when the background Chromium 
   const token = makeFakeSessionToken()
   let directCalls = 0
   let chromiumCalls = 0
-  const fakeFetch = async () => {
+  let directBody = null
+  const fakeFetch = async (_url, init) => {
     directCalls += 1
+    directBody = JSON.parse(init.body)
     return new Response('a0:"fallback ok"\nad:{"finishReason":"stop"}\n', {
       status: 200,
       headers: { "content-type": "text/plain" },
@@ -788,6 +790,7 @@ test("22. Auto transport falls back to direct HTTP when the background Chromium 
   assert.equal(resp.status, 200)
   assert.equal(chromiumCalls, 1)
   assert.equal(directCalls, 1)
+  assert.equal(directBody.recaptchaV3Token, "tok")
   const j = await resp.json()
   assert.equal(j.choices[0].message.content, "fallback ok")
 })
@@ -1194,5 +1197,158 @@ test("28. Tool-call aliases and Anthropic usage from ad: finish metadata", async
     assert.deepEqual(json.usage, { input_tokens: 21, output_tokens: 4 })
   } finally {
     fakeServer.close()
+  }
+})
+
+test("29. Oversized prompts are trimmed to arena.ai's 120000-character limit and dropped-message images are not uploaded", async () => {
+  const hits = []
+  const pngA =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+  const pngB =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks)
+    const text = raw.toString("utf8")
+    let json = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    hits.push({ url: req.url, method: req.method, body: json })
+
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify([
+          {
+            arena: "text",
+            models: [
+              {
+                id: "uuid-vision",
+                publicName: "vision-model",
+                capabilities: { inputCapabilities: { text: true, image: true } },
+              },
+            ],
+          },
+        ]),
+      )
+      return
+    }
+    if (req.url === "/api/storage/generate-upload-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ uploadUrl: `${origin}/r2/upload`, key: "user/uploaded-image.png" }))
+      return
+    }
+    if (req.method === "PUT") {
+      res.writeHead(200)
+      res.end("")
+      return
+    }
+    if (req.url === "/api/storage/get-signed-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ url: `${origin}/signed/user/uploaded-image.png?X-Amz-Expires=3600` }))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"ok"\n')
+    res.write('ad:{"finishReason":"stop"}\n')
+    res.end()
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          { role: "system", content: "S".repeat(80000) },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "old question " + "A".repeat(50000) },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngA}` } },
+            ],
+          },
+          { role: "assistant", content: "B".repeat(50000) },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "latest question" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngB}` } },
+            ],
+          },
+        ],
+      },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(resp.status, 200)
+    const createHit = hits.find((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHit, "create-evaluation was called")
+    const content = createHit.body.userMessage.content
+    assert.ok(content.length <= 120000, `prompt length ${content.length} exceeds 120000`)
+    assert.ok(content.startsWith("[System Instructions]\nSSSS"))
+    assert.ok(content.includes("latest question"))
+    assert.ok(content.includes("omitted to fit arena.ai's 120000-character message limit"))
+    assert.ok(!content.includes("old question"))
+    assert.equal(createHit.body.userMessage.experimental_attachments.length, 1)
+    assert.equal(hits.filter((h) => h.url === "/api/storage/generate-upload-url").length, 1)
+    assert.equal(hits.filter((h) => h.url === "/api/storage/get-signed-url").length, 1)
+    assert.equal(hits.filter((h) => h.method === "PUT").length, 1)
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("30. 'Invalid user message content' explains arena.ai's 120000-character message limit", () => {
+  const out = explainArenaError(
+    { status: 400, type: "api_error", message: '{"error":"Invalid user message content"}' },
+    { id: "vision-model" },
+  )
+  assert.equal(out.status, 400)
+  assert.equal(out.type, "invalid_request_error")
+  assert.ok(out.message.includes("120000"))
+})
+
+test("31. 429 responses surface arena.ai's Retry-After wait time", async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url.startsWith("/nextjs-api/model-catalog")) {
+      res.writeHead(200, { "content-type": "application/json" })
+      return res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+    }
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "600" })
+    res.end('{"error":"Too Many Requests","message":"Too Many Requests"}')
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleOpenAIChat(
+      { model: "test-model", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(resp.status, 429)
+    assert.equal(resp.headers.get("retry-after"), "600")
+    const json = await resp.json()
+    assert.match(json.error.message, /约 10 分钟/)
+    assert.match(json.error.message, /about 10 minute/)
+  } finally {
+    srv.close()
   }
 })

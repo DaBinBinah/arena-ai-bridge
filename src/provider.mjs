@@ -17,6 +17,7 @@ import {
   ArenaChromiumTransport,
   chromiumAvailable,
   defaultChromiumProfileDir,
+  defaultHeadlessProfileDir,
   getSharedChromiumTransport,
   interactiveBrowserLogin,
 } from "./chromium-fetch.mjs"
@@ -24,6 +25,17 @@ import {
 export const PROVIDER_ID = "arena"
 const REFRESH_LEAD_MS = 5 * 60 * 1000
 const EXPIRY_SKEW_MS = 30_000
+
+// reCAPTCHA v3 scores the browser profile at mint time. The dedicated isolated profile is
+// pristine (no browsing history / Google session) and arena.ai scores its tokens ~0, which
+// surfaces as "403 recaptcha validation failed". Default the background transport to the
+// trusted login profile so it mints tokens like the real browser. Set
+// ARENA_BACKGROUND_PROFILE=isolated (or the plugin option) to keep the old behaviour.
+export function resolveBackgroundProfile(raw) {
+  const v = String(raw ?? "").trim().toLowerCase()
+  if (v === "isolated" || v === "fresh" || v === "clean") return defaultHeadlessProfileDir()
+  return defaultChromiumProfileDir()
+}
 
 export function resolveTransportMode(raw) {
   if (raw === true) return "chromium"
@@ -92,7 +104,17 @@ export function createArenaProviderHooks(input = {}, options = {}) {
   const browserLoginImpl = options.interactiveBrowserLogin || interactiveBrowserLogin
   const getChromium =
     options.getChromiumTransport ||
-    (() => (chromiumAvailable() ? getSharedChromiumTransport({ origin }) : null))
+    (() =>
+      chromiumAvailable()
+        ? getSharedChromiumTransport({
+            origin,
+            // reCAPTCHA v3 scores the browser profile that mints the token. The isolated
+            // profile is brand new and scores ~0, so arena.ai rejects its tokens with 403
+            // recaptcha validation failed. The login profile has the user's real browsing
+            // history / Google session and mints tokens the same way the browser does.
+            profileDir: backgroundProfileDir(),
+          })
+        : null)
 
   const authClient = options.authClient || createArenaAuthClient({ fetchImpl, origin })
   const modelCatalog = options.modelCatalog || createModelCatalog({ fetchImpl, origin })
@@ -103,6 +125,11 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     if (options && options[key] !== undefined) return options[key]
     return fallback
   }
+
+  const backgroundProfileDir = () =>
+    resolveBackgroundProfile(
+      process.env.ARENA_BACKGROUND_PROFILE ?? readOption("background_profile", "trusted"),
+    )
 
   const getTransportMode = () => {
     const envOverride = process.env.ARENA_TRANSPORT
@@ -471,6 +498,13 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           default: false,
           label: "强制 Chromium 传输层",
           description: "开启后强制走内置后台 Chromium 传输；关闭时自动优先 Chromium、无浏览器时回落直连。",
+        },
+        {
+          key: "background_profile",
+          type: "string",
+          default: "trusted",
+          label: "后台浏览器资料（验证码）",
+          description: "reCAPTCHA v3 会给签发 token 的浏览器资料打分。默认用已登录的可信资料签发，避免 arena.ai 返回 403 recaptcha validation failed；改为 isolated 则使用全新隔离资料（分数低，可能 403）。也可通过 ARENA_BACKGROUND_PROFILE=isolated 设置。",
         },
         {
           key: "supabase_anon_key",

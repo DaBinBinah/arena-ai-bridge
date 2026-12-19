@@ -26,7 +26,7 @@ import {
   readDevToolsActivePort,
 } from "../src/chromium-fetch.mjs"
 import { createModelCatalog, normalizeModelId, parseModelCatalogSections, toMagpieModelsMap } from "../src/arena-models.mjs"
-import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
+import { createArenaProviderHooks, PROVIDER_ID, resolveBackgroundProfile } from "../src/provider.mjs"
 import { explainArenaError } from "../src/stream-parse.mjs"
 import { createToolCallSplitter } from "../src/tool-bridge.mjs"
 import { countSafeDirectBattleTurns, pickDirectBattleSafeSessionId, uuid7 } from "../src/uuid7.mjs"
@@ -1455,4 +1455,64 @@ test("33. Expired cookie uses direct refresh_token exchange when Supabase anon k
   assert.equal(json.choices[0].message.content, "renewed")
   assert.equal(refreshCalls, 1)
   assert.equal(serverCalls, 0)
+})
+
+test("34. Node-direct requests during Chromium cooldown still carry a minted reCAPTCHA token", async () => {
+  const token = makeFakeSessionToken()
+  let mintCalls = 0
+  let chromiumFetchCalls = 0
+  const directBodies = []
+  const fakeFetch = async (_url, init) => {
+    directBodies.push(JSON.parse(init.body))
+    return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    })
+  }
+  const fakeChromium = {
+    async syncAuthCookies() {},
+    async mintRecaptchaV3Token() {
+      mintCalls += 1
+      return `tok-${mintCalls}`
+    },
+    async fetch() {
+      chromiumFetchCalls += 1
+      throw new Error("page reload ... Cloudflare challenge")
+    },
+  }
+  const client = createArenaClient({
+    origin: "https://arena.local",
+    modelCatalog: { resolveModel: async (m) => ({ id: m, upstreamId: m, modality: "chat" }) },
+    fetchImpl: fakeFetch,
+    getChromiumTransport: () => fakeChromium,
+    getTransportMode: () => "auto",
+  })
+  const auth = async () => ({ token, accountId: "acc" })
+
+  const r1 = await client.handleOpenAIChat(
+    { model: "m", stream: false, messages: [{ role: "user", content: "first" }] },
+    auth,
+  )
+  assert.equal(r1.status, 200)
+  await r1.json()
+
+  const r2 = await client.handleOpenAIChat(
+    { model: "m", stream: false, messages: [{ role: "user", content: "second" }] },
+    auth,
+  )
+  assert.equal(r2.status, 200)
+  await r2.json()
+
+  assert.equal(chromiumFetchCalls, 1)
+  assert.equal(directBodies.length, 2)
+  for (const body of directBodies) {
+    assert.ok(body.recaptchaV3Token, "node-direct fallback must never send an empty recaptchaV3Token")
+  }
+})
+
+test("35. Background profile defaults to trusted (reCAPTCHA score) with an isolated opt-out", () => {
+  assert.equal(resolveBackgroundProfile(undefined), defaultChromiumProfileDir())
+  assert.equal(resolveBackgroundProfile("trusted"), defaultChromiumProfileDir())
+  assert.equal(resolveBackgroundProfile("ISOLATED"), defaultHeadlessProfileDir())
+  assert.equal(resolveBackgroundProfile("fresh"), defaultHeadlessProfileDir())
 })

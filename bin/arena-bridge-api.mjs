@@ -17,6 +17,8 @@ import { createModelCatalog } from "../src/arena-models.mjs"
 import {
   chromiumAvailable,
   closeSharedChromiumTransport,
+  defaultChromiumProfileDir,
+  defaultHeadlessProfileDir,
   getSharedChromiumTransport,
   interactiveBrowserLogin,
 } from "../src/chromium-fetch.mjs"
@@ -292,7 +294,16 @@ async function runCli() {
   const arenaClient = createArenaClient({
     origin: ARENA_ORIGIN,
     modelCatalog,
-    getChromiumTransport: () => (chromiumAvailable() ? getSharedChromiumTransport({ origin: ARENA_ORIGIN }) : null),
+    getChromiumTransport: () =>
+      chromiumAvailable()
+        ? getSharedChromiumTransport({
+            origin: ARENA_ORIGIN,
+            profileDir:
+              String(process.env.ARENA_BACKGROUND_PROFILE || "").trim().toLowerCase() === "isolated"
+                ? defaultHeadlessProfileDir()
+                : defaultChromiumProfileDir(),
+          })
+        : null,
   })
 
   const resolveAuth = async ({ forceRefresh = false, signal } = {}) => {

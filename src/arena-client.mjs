@@ -395,6 +395,36 @@ export function createArenaClient({
   }
 
   let chromiumCooldownUntil = 0
+  // reCAPTCHA v3 tokens must be produced inside a real page context, but they can be
+  // attached to a request sent by either transport. Keep the last minted token at the
+  // client level so the node-direct fallback (used while Chromium is cooling down) never
+  // sends an empty recaptchaV3Token, which arena.ai rejects with 403.
+  let cachedRecaptchaToken = ""
+  let cachedRecaptchaTokenAt = 0
+  const RECAPTCHA_CACHE_TTL_MS = 90_000
+
+  async function obtainRecaptchaToken({ authState, forceFresh = false, signal } = {}) {
+    const usable = cachedRecaptchaToken && Date.now() - cachedRecaptchaTokenAt < RECAPTCHA_CACHE_TTL_MS
+    if (usable && !forceFresh) return cachedRecaptchaToken
+
+    // Minting uses the headless page's grecaptcha, independent of which transport will
+    // actually send the request. It stays available even during a fetch cooldown.
+    const minter = getChromiumTransport?.()
+    if (minter && typeof minter.mintRecaptchaV3Token === "function") {
+      try {
+        await minter.syncAuthCookies(authState?.token, authState?.extraCookies || {}, { signal })
+        const token = await minter.mintRecaptchaV3Token({ force: !!forceFresh, signal })
+        if (token) {
+          cachedRecaptchaToken = token
+          cachedRecaptchaTokenAt = Date.now()
+          return token
+        }
+      } catch {
+        // Reuse a recent cached token if a fresh mint fails.
+      }
+    }
+    return cachedRecaptchaToken || ""
+  }
 
   async function sendUpstream({
     url,
@@ -408,19 +438,16 @@ export function createArenaClient({
     // browser) skip Chromium for a while so requests do not pay the page-load timeout each time.
     const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
     const chromium = useChromium ? getChromiumTransport?.() : null
-    // Keep a minted reCAPTCHA token so the direct-HTTP fallback can still send a valid request
-    // when the Chromium fetch itself fails (e.g. page reload) after minting.
-    let recaptchaToken = authState.recaptchaToken || ""
+    // Always secure a token BEFORE choosing the send transport. On compaction-sized payloads
+    // Chromium may fail and cool down; the node fallback still needs a non-empty token.
+    let recaptchaToken =
+      (await obtainRecaptchaToken({ authState, forceFresh: forceFreshRecaptcha, signal })) ||
+      authState.recaptchaToken ||
+      ""
 
     if (chromium) {
       try {
         await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
-        if (!recaptchaToken || forceFreshRecaptcha) {
-          recaptchaToken = await chromium.mintRecaptchaV3Token({
-            force: forceFreshRecaptcha,
-            signal,
-          })
-        }
         const bodyPayload = { ...payload, recaptchaV3Token: recaptchaToken }
         return await chromium.fetch(url, {
           method: "POST",

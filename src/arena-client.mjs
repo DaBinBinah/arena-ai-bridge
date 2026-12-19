@@ -129,6 +129,11 @@ function formatCitationsFooter(citations) {
   return lines.length ? `\n\nSources:\n${lines.join("\n")}` : ""
 }
 
+function isChromiumPageReloadError(err) {
+  const msg = String(err?.message || err || "")
+  return /page reloaded in background Chromium|Cannot find default execution context|Execution context was destroyed/i.test(msg)
+}
+
 export function createArenaClient({
   origin = ARENA_ORIGIN,
   fetchImpl = globalThis.fetch,
@@ -305,6 +310,7 @@ export function createArenaClient({
     let attempt = buildAttempt(false)
     let retriedAuth = false
     let retriedRecaptcha = false
+    let retriedPageReload = false
 
     while (true) {
       let resp
@@ -317,6 +323,12 @@ export function createArenaClient({
           forceFreshRecaptcha: retriedRecaptcha,
         })
       } catch (err) {
+        // The background arena.ai tab reloaded (Cloudflare re-check / redirect) before the
+        // upstream answered: nothing reached the client yet, so one transparent retry is safe.
+        if (!retriedPageReload && !signal?.aborted && isChromiumPageReloadError(err)) {
+          retriedPageReload = true
+          continue
+        }
         return {
           errorResponse: errorJsonResponse({
             status: 503,

@@ -230,17 +230,51 @@ class CdpSession {
   }
 }
 
+// CDP errors that only mean "the page is between documents" (initial load, Cloudflare
+// challenge reload, redirect). They are safe to retry once a new main-frame context exists.
+const TRANSIENT_CONTEXT_ERROR =
+  /Cannot find default execution context|Cannot find context with specified id|Execution context was destroyed|Inspected target navigated or closed|Execution context is not available|Promise was collected/i
+
+export function isTransientContextError(err) {
+  return TRANSIENT_CONTEXT_ERROR.test(String(err?.message || err || ""))
+}
+
+const READY_PROBE = `(() => {
+  try {
+    const title = String(document.title || '');
+    const cf = /just a moment|attention required|checking your browser|请稍候/i.test(title) ||
+      !!document.querySelector('#challenge-form, #challenge-running, #cf-challenge-running, .cf-browser-verification, script[src*="/cdn-cgi/challenge-platform/"]');
+    return { state: document.readyState, origin: location.origin, href: location.href, cf };
+  } catch (e) {
+    return { error: String(e && e.message || e) };
+  }
+})()`
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
 export class ArenaChromiumTransport {
   constructor({
     binaryPath,
     profileDir = defaultChromiumProfileDir(),
     origin = ARENA_ORIGIN,
     recaptchaTtlMs = 100_000,
+    pageReadyTimeoutMs = 45_000,
+    headless = true,
   } = {}) {
     this.binaryPath = binaryPath || null
     this.profileDir = profileDir
     this.origin = String(origin || ARENA_ORIGIN).replace(/\/+$/, "")
+    this.startUrl =
+      this.origin === String(ARENA_ORIGIN).replace(/\/+$/, "") ? ARENA_DIRECT_URL : `${this.origin}/?mode=direct`
     this.recaptchaTtlMs = recaptchaTtlMs
+    this.pageReadyTimeoutMs = pageReadyTimeoutMs
+    this.headless = headless
+
+    // Main-frame execution context tracking (fed by Runtime.executionContext* events)
+    this.mainFrameId = ""
+    this.mainContextId = 0
+    this.contextEpoch = 0
+    this.readyEpoch = -1
 
     this.proc = null
     this.port = 0
@@ -248,6 +282,8 @@ export class ArenaChromiumTransport {
     this.bootPromise = null
     this.bindingReady = false
     this.streamHandlers = new Map()
+    // reqIds whose fetch script is actually running inside the current document
+    this.startedStreams = new Set()
     this.lastSyncedToken = ""
 
     this.recaptchaToken = ""
@@ -256,10 +292,16 @@ export class ArenaChromiumTransport {
   }
 
   async ensureStarted({ signal } = {}) {
-    if (this.cdp && !this.cdp.closed && this.proc && this.proc.exitCode === null) {
+    if (this.bindingReady && this.cdp && !this.cdp.closed && this.proc && this.proc.exitCode === null) {
       return this.cdp
     }
     if (this.bootPromise) return this.bootPromise
+
+    // CDP socket dropped while Chromium is still alive: kill it first, otherwise a second
+    // instance on the same --user-data-dir would fail on the profile lock.
+    if (this.proc && this.proc.exitCode === null) {
+      this.close()
+    }
 
     this.bootPromise = (async () => {
       const bin = this.binaryPath || findChromiumBinary()
@@ -271,7 +313,7 @@ export class ArenaChromiumTransport {
       fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 })
       const port = await getFreePort()
       const args = [
-        "--headless=new",
+        ...(this.headless ? ["--headless=new"] : []),
         `--remote-debugging-port=${port}`,
         `--user-data-dir=${this.profileDir}`,
         "--no-first-run",
@@ -279,7 +321,8 @@ export class ArenaChromiumTransport {
         "--disable-blink-features=AutomationControlled",
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
-        ARENA_DIRECT_URL,
+        "--disable-backgrounding-occluded-windows",
+        "about:blank",
       ]
       if (process.platform === "linux" && process.getuid?.() === 0) {
         args.push("--no-sandbox")
@@ -292,50 +335,60 @@ export class ArenaChromiumTransport {
       this.proc = proc
       this.port = port
       proc.once("exit", () => {
+        if (this.proc !== proc) return
         this.cdp?.close()
         this.cdp = null
         this.proc = null
         this.bindingReady = false
         this.lastSyncedToken = ""
+        this._failActiveStreams("Background Chromium exited during the request")
       })
 
-      const targets = await waitForCdpEndpoint(port, { signal })
-      const pageTarget =
-        targets.find((t) => t.type === "page" && String(t.url || "").includes("arena.ai")) ||
-        targets.find((t) => t.type === "page")
-      if (!pageTarget?.webSocketDebuggerUrl) {
-        throw new Error("Chromium started but no page target was exposed over CDP.")
-      }
-
-      const cdp = new CdpSession(pageTarget.webSocketDebuggerUrl)
-      await cdp.connect()
-      await cdp.send("Runtime.enable")
-      await cdp.send("Page.enable")
-      await cdp.send("Network.enable")
-      // Emulate focus without ever stealing the user's window focus
-      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {})
-
-      await cdp.send("Runtime.addBinding", { name: "__arenaBridgeStreamEmit" })
-      cdp.on("Runtime.bindingCalled", (params) => {
-        if (params.name !== "__arenaBridgeStreamEmit") return
-        let evt
-        try {
-          evt = JSON.parse(params.payload)
-        } catch {
-          return
+      try {
+        const targets = await waitForCdpEndpoint(port, { signal })
+        const pageTarget = targets.find((t) => t.type === "page")
+        if (!pageTarget?.webSocketDebuggerUrl) {
+          throw new Error("Chromium started but no page target was exposed over CDP.")
         }
-        const handler = this.streamHandlers.get(evt.id)
-        if (handler) handler(evt)
-      })
 
-      if (!String(pageTarget.url || "").startsWith(this.origin)) {
-        await cdp.send("Page.navigate", { url: ARENA_DIRECT_URL })
-        await this._waitForDocumentReady(cdp, { timeoutMs: 20_000, signal })
+        const cdp = new CdpSession(pageTarget.webSocketDebuggerUrl)
+        await cdp.connect()
+        this._trackContexts(cdp)
+
+        await cdp.send("Page.enable")
+        const tree = await cdp.send("Page.getFrameTree").catch(() => null)
+        if (tree?.frameTree?.frame?.id) this.mainFrameId = tree.frameTree.frame.id
+        await cdp.send("Runtime.enable")
+        await cdp.send("Network.enable")
+        // Emulate focus without ever stealing the user's window focus
+        await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {})
+
+        // Bindings registered without a context name survive navigations.
+        await cdp.send("Runtime.addBinding", { name: "__arenaBridgeStreamEmit" })
+        cdp.on("Runtime.bindingCalled", (params) => {
+          if (params.name !== "__arenaBridgeStreamEmit") return
+          let evt
+          try {
+            evt = JSON.parse(params.payload)
+          } catch {
+            return
+          }
+          const handler = this.streamHandlers.get(evt.id)
+          if (handler) handler(evt)
+        })
+
+        // Navigate only after every listener is in place, then wait for a real arena.ai
+        // document (not about:blank, not a Cloudflare interstitial).
+        await cdp.send("Page.navigate", { url: this.startUrl })
+        this.cdp = cdp
+        await this._waitForPageReady({ signal })
+
+        this.bindingReady = true
+        return cdp
+      } catch (err) {
+        this.close()
+        throw err
       }
-
-      this.cdp = cdp
-      this.bindingReady = true
-      return cdp
     })().finally(() => {
       this.bootPromise = null
     })
@@ -343,20 +396,139 @@ export class ArenaChromiumTransport {
     return this.bootPromise
   }
 
-  async _waitForDocumentReady(cdp, { timeoutMs = 20_000, signal } = {}) {
+  _trackContexts(cdp) {
+    cdp.on("Page.frameNavigated", ({ frame }) => {
+      if (frame && !frame.parentId) this.mainFrameId = frame.id
+    })
+    cdp.on("Runtime.executionContextCreated", ({ context }) => {
+      const aux = context?.auxData || {}
+      if (!aux.isDefault) return
+      if (this.mainFrameId && aux.frameId && aux.frameId !== this.mainFrameId) return
+      this.mainContextId = context.id
+      this.contextEpoch += 1
+    })
+    cdp.on("Runtime.executionContextDestroyed", (params) => {
+      const id = params?.executionContextId
+      if (id && id === this.mainContextId) this._onMainContextGone()
+    })
+    cdp.on("Runtime.executionContextsCleared", () => this._onMainContextGone())
+  }
+
+  _onMainContextGone() {
+    if (!this.mainContextId) return
+    this.mainContextId = 0
+    // The page that ran in-flight fetches is gone; their streams can never finish.
+    this._failActiveStreams(
+      { onlyStarted: true },
+      "arena.ai page reloaded in background Chromium during the request (Cloudflare check or redirect); please retry",
+    )
+  }
+
+  _failActiveStreams(opts, message) {
+    if (typeof opts === "string") {
+      message = opts
+      opts = {}
+    }
+    const ids = opts?.onlyStarted ? [...this.startedStreams] : [...this.streamHandlers.keys()]
+    this.startedStreams.clear()
+    const handlers = []
+    for (const id of ids) {
+      const h = this.streamHandlers.get(id)
+      if (h) handlers.push(h)
+      this.streamHandlers.delete(id)
+    }
+    for (const handler of handlers) {
+      try {
+        handler({ type: "error", message })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async _probePage() {
+    const cdp = this.cdp
+    if (!cdp || cdp.closed) throw new Error("CDP session closed")
+    const res = await cdp.send("Runtime.evaluate", { expression: READY_PROBE, returnByValue: true })
+    return res?.result?.value || null
+  }
+
+  /**
+   * Waits until the main frame holds a fully parsed same-origin arena.ai document that is not
+   * a Cloudflare challenge. Context-loss errors while the page is switching documents are
+   * expected and simply polled through.
+   */
+  async _waitForPageReady({ signal, timeoutMs = this.pageReadyTimeoutMs } = {}) {
     const deadline = Date.now() + timeoutMs
+    let last = null
+    let offOriginSince = 0
+    let renavigated = false
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("Aborted waiting for arena.ai page")
-      const res = await cdp
-        .send("Runtime.evaluate", {
-          expression: "document.readyState",
-          returnByValue: true,
-        })
-        .catch(() => null)
-      const state = res?.result?.value
-      if (state === "interactive" || state === "complete") return
-      await new Promise((r) => setTimeout(r, 200))
+      if (!this.cdp || this.cdp.closed) throw new Error("Background Chromium closed while loading arena.ai")
+      let probe = null
+      const epochBefore = this.contextEpoch
+      try {
+        probe = await this._probePage()
+      } catch (err) {
+        if (!isTransientContextError(err)) throw err
+      }
+      if (probe && !probe.error) {
+        last = probe
+        const sameOrigin = probe.origin === this.origin
+        if (sameOrigin && !probe.cf && (probe.state === "interactive" || probe.state === "complete")) {
+          if (this.mainContextId && this.contextEpoch === epochBefore) {
+            this.readyEpoch = epochBefore
+            return probe
+          }
+        }
+        if (!sameOrigin && !probe.cf) {
+          offOriginSince ||= Date.now()
+          // Stuck on about:blank / an error page: kick the navigation once more.
+          if (!renavigated && Date.now() - offOriginSince > 5_000) {
+            renavigated = true
+            await this.cdp.send("Page.navigate", { url: this.startUrl }).catch(() => {})
+          }
+        } else {
+          offOriginSince = 0
+        }
+      }
+      await sleep(250)
     }
+    const where = last?.href ? ` (last page: ${last.href}${last.cf ? ", Cloudflare challenge" : ""})` : ""
+    throw new Error(
+      `arena.ai did not finish loading in background Chromium within ${Math.round(timeoutMs / 1000)}s${where}. Check the network/proxy, or sign in again via browser login.`,
+    )
+  }
+
+  /**
+   * Runtime.evaluate that survives the page switching documents: waits for a ready arena.ai
+   * page and retries on "Cannot find default execution context" and friends.
+   */
+  async _evaluate(params, { signal, timeoutMs = this.pageReadyTimeoutMs } = {}) {
+    const deadline = Date.now() + timeoutMs
+    let lastErr = null
+    // Re-verify whenever the main document changed since it was last confirmed ready, so
+    // nothing runs on a Cloudflare interstitial that is about to replace itself.
+    const pageChanged = () => !this.mainContextId || this.readyEpoch !== this.contextEpoch
+    let needReady = pageChanged()
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw signal.reason || new Error("Aborted")
+      const cdp = await this.ensureStarted({ signal })
+      if (needReady || pageChanged()) {
+        await this._waitForPageReady({ signal, timeoutMs: Math.max(1_000, deadline - Date.now()) })
+        needReady = false
+      }
+      try {
+        return await cdp.send("Runtime.evaluate", params)
+      } catch (err) {
+        if (!isTransientContextError(err)) throw err
+        lastErr = err
+        needReady = true
+        await sleep(200)
+      }
+    }
+    throw lastErr || new Error("Timed out waiting for an arena.ai execution context")
   }
 
   async syncAuthCookies(token, extraCookies = {}, { signal } = {}) {
@@ -418,7 +590,6 @@ export class ArenaChromiumTransport {
     if (this.pendingRecaptcha) return this.pendingRecaptcha
 
     this.pendingRecaptcha = (async () => {
-      const cdp = await this.ensureStarted({ signal })
       const expr = `(async () => {
         const fallbackKey = ${JSON.stringify(sitekey)};
         const actionName = ${JSON.stringify(action)};
@@ -443,11 +614,10 @@ export class ArenaChromiumTransport {
         throw new Error('grecaptcha.enterprise not loaded on arena.ai page');
       })()`
 
-      const evalRes = await cdp.send("Runtime.evaluate", {
-        expression: expr,
-        awaitPromise: true,
-        returnByValue: true,
-      })
+      const evalRes = await this._evaluate(
+        { expression: expr, awaitPromise: true, returnByValue: true },
+        { signal },
+      )
       if (evalRes?.exceptionDetails) {
         const detail =
           evalRes.exceptionDetails.exception?.description ||
@@ -509,6 +679,7 @@ export class ArenaChromiumTransport {
       },
       cancel: () => {
         this.streamHandlers.delete(reqId)
+        this.startedStreams.delete(reqId)
         cdp
           .send("Runtime.evaluate", {
             expression: `window.__arenaBridgeAborts && window.__arenaBridgeAborts[${JSON.stringify(reqId)}] && window.__arenaBridgeAborts[${JSON.stringify(reqId)}].abort()`,
@@ -526,10 +697,12 @@ export class ArenaChromiumTransport {
         else bufferedChunks.push(bytes)
       } else if (evt.type === "end") {
         this.streamHandlers.delete(reqId)
+        this.startedStreams.delete(reqId)
         if (streamController) streamController.close()
         else streamEnded = true
       } else if (evt.type === "error") {
         this.streamHandlers.delete(reqId)
+        this.startedStreams.delete(reqId)
         const err = new Error(evt.message || "Chromium fetch failed")
         rejectMeta(err)
         if (streamController) streamController.error(err)
@@ -539,6 +712,7 @@ export class ArenaChromiumTransport {
 
     const onAbort = () => {
       this.streamHandlers.delete(reqId)
+      this.startedStreams.delete(reqId)
       const err = init.signal?.reason || new Error("Aborted")
       rejectMeta(err)
       cdp
@@ -598,13 +772,20 @@ export class ArenaChromiumTransport {
       }
     })()`
 
-    cdp
-      .send("Runtime.evaluate", {
-        expression: expr,
-        awaitPromise: false,
+    // Retried on context loss: the send fails before the page runs anything, so the
+    // request is never issued twice.
+    this._evaluate({ expression: expr, awaitPromise: false }, { signal: init.signal })
+      .then((res) => {
+        if (this.streamHandlers.has(reqId)) this.startedStreams.add(reqId)
+        if (res?.exceptionDetails) {
+          throw new Error(
+            res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Chromium fetch failed to start",
+          )
+        }
       })
       .catch((err) => {
         this.streamHandlers.delete(reqId)
+        this.startedStreams.delete(reqId)
         rejectMeta(err)
       })
 
@@ -628,6 +809,10 @@ export class ArenaChromiumTransport {
     this.cdp = null
     this.bindingReady = false
     this.lastSyncedToken = ""
+    this.mainContextId = 0
+    this.recaptchaToken = ""
+    this.recaptchaTokenAt = 0
+    this._failActiveStreams("Background Chromium transport was closed")
     if (this.proc && this.proc.exitCode === null) {
       try {
         this.proc.kill("SIGTERM")

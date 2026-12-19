@@ -930,3 +930,269 @@ test("25. Expired cookie session renews via arena.ai /api/me Set-Cookie (no anon
   assert.equal(persisted.length, 1)
   assert.equal(persisted[0].body.type, "api")
 })
+
+test("26. Image inputs are uploaded to arena.ai and attached to the evaluation payload", async () => {
+  const hits = []
+  let putCount = 0
+  const pngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks)
+    const text = raw.toString("utf8")
+    let json = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    hits.push({ url: req.url, method: req.method, body: json, bytes: raw.length })
+
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify([
+          {
+            arena: "text",
+            models: [
+              {
+                id: "uuid-vision",
+                publicName: "vision-model",
+                capabilities: { inputCapabilities: { text: true, image: true } },
+              },
+            ],
+          },
+        ]),
+      )
+      return
+    }
+    if (req.url === "/api/storage/generate-upload-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ uploadUrl: `${origin}/r2/upload`, key: "user/abc-image.png" }))
+      return
+    }
+    if (req.url === "/r2/upload" && req.method === "PUT") {
+      putCount += 1
+      res.writeHead(200)
+      res.end("")
+      return
+    }
+    if (req.url === "/api/storage/get-signed-url") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ url: `${origin}/signed/user/abc-image.png?X-Amz-Expires=3600` }))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"red"\n')
+    res.write('ad:{"finishReason":"stop","usage":{"promptTokens":12,"completionTokens":3}}\n')
+    res.end()
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const catalog = createModelCatalog({ origin })
+    const client = createArenaClient({
+      origin,
+      modelCatalog: catalog,
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resolveAuth = async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" })
+
+    const r1 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "What color is this image?" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } },
+            ],
+          },
+        ],
+      },
+      resolveAuth,
+    )
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].message.content, "red")
+    assert.deepEqual(j1.usage, { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 })
+
+    const createHit = hits.find((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHit, "create-evaluation was called")
+    assert.equal(createHit.body.userMessage.experimental_attachments.length, 1)
+    assert.deepEqual(createHit.body.userMessage.experimental_attachments[0], {
+      name: "user/abc-image.png",
+      contentType: "image/png",
+      url: `${origin}/signed/user/abc-image.png?X-Amz-Expires=3600`,
+    })
+    assert.ok(createHit.body.userMessage.content.includes("What color is this image?"))
+    assert.equal(putCount, 1)
+
+    // Image-only message must not send an empty prompt, and the cached image is not re-uploaded.
+    const r2 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}` } }],
+          },
+        ],
+      },
+      resolveAuth,
+    )
+    assert.equal(r2.status, 200)
+    const createHits = hits.filter((h) => h.url === "/nextjs-api/stream/create-evaluation")
+    assert.ok(createHits.at(-1).body.userMessage.content.trim().length > 0)
+    assert.equal(putCount, 1)
+
+    // Streaming usage is emitted when stream_options.include_usage is requested.
+    const r3 = await client.handleOpenAIChat(
+      {
+        model: "vision-model",
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: "user", content: "Hi" }],
+      },
+      resolveAuth,
+    )
+    const sse = await r3.text()
+    assert.ok(sse.includes('"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}'))
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("27. Tool bridge keeps full descriptions, strengthens instructions, honors tool_choice none, and parses fenced JSON", async () => {
+  const captured = []
+  const longDescription = "Run JavaScript code. " + "Detail. ".repeat(120)
+  let reply = '<client_tool_call>\n```json\n{"name":"get_weather","arguments":{"city":"Tokyo"}}\n```\n</client_tool_call>'
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const text = Buffer.concat(chunks).toString("utf8")
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+      return
+    }
+    captured.push(JSON.parse(text))
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.end(`a0:${JSON.stringify(reply)}\nad:{"finishReason":"stop"}\n`)
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const catalog = createModelCatalog({ origin })
+    const client = createArenaClient({
+      origin,
+      modelCatalog: catalog,
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resolveAuth = async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" })
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: longDescription,
+          parameters: { type: "object", properties: { city: { type: "string" } } },
+        },
+      },
+    ]
+
+    const r1 = await client.handleOpenAIChat(
+      {
+        model: "test-model",
+        stream: false,
+        messages: [{ role: "user", content: "Weather?" }],
+        tools,
+        tool_choice: "auto",
+      },
+      resolveAuth,
+    )
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls")
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "get_weather")
+    assert.deepEqual(JSON.parse(j1.choices[0].message.tool_calls[0].function.arguments), {
+      city: "Tokyo",
+    })
+    const prompt1 = captured[0].userMessage.content
+    assert.ok(prompt1.includes("Detail. ".repeat(100)), "long description is preserved")
+    assert.ok(prompt1.includes("Never claim a listed tool is unavailable"))
+    assert.ok(prompt1.includes("<client_tool_call>"))
+
+    // tool_choice: "none" sends no tool section and passes the model output through as text.
+    reply = "Just text."
+    const r2 = await client.handleOpenAIChat(
+      {
+        model: "test-model",
+        stream: false,
+        messages: [{ role: "user", content: "No tools" }],
+        tools,
+        tool_choice: "none",
+      },
+      resolveAuth,
+    )
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].message.content, "Just text.")
+    assert.ok(!captured[1].userMessage.content.includes("<client_tools>"))
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("28. Tool-call aliases and Anthropic usage from ad: finish metadata", async () => {
+  const splitter = createToolCallSplitter(["get_weather"])
+  const emitted = splitter.push(
+    'Thinking... <tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call> done',
+  )
+  const call = emitted.find((e) => e.type === "tool_call")
+  assert.ok(call)
+  assert.equal(call.call.name, "get_weather")
+  assert.deepEqual(call.call.arguments, { city: "Paris" })
+  const text = emitted.filter((e) => e.type === "text").map((e) => e.text).join("")
+  assert.equal(text, "Thinking...  done")
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify([{ arena: "text", models: [{ id: "uuid-m", publicName: "test-model" }] }]))
+      return
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('a0:"Hi"\n')
+    res.write('ad:{"finishReason":"stop","usage":{"promptTokens":21,"completionTokens":4}}\n')
+    res.end()
+  })
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${fakeServer.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const resp = await client.handleAnthropicMessages(
+      { model: "test-model", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    const json = await resp.json()
+    assert.deepEqual(json.usage, { input_tokens: 21, output_tokens: 4 })
+  } finally {
+    fakeServer.close()
+  }
+})

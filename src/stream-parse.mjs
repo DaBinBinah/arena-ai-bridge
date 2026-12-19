@@ -151,6 +151,24 @@ export function classifyUpstreamError(errorValue) {
   return { status: 502, type: "api_error", message: msg }
 }
 
+export function normalizeArenaUsage(raw) {
+  if (!raw || typeof raw !== "object") return null
+  const promptRaw = raw.promptTokens ?? raw.prompt_tokens ?? raw.input_tokens ?? raw.inputTokens
+  const completionRaw =
+    raw.completionTokens ?? raw.completion_tokens ?? raw.output_tokens ?? raw.outputTokens
+  const promptTokens = Number(promptRaw)
+  const completionTokens = Number(completionRaw)
+  if (!Number.isFinite(promptTokens) && !Number.isFinite(completionTokens)) return null
+  const prompt = Number.isFinite(promptTokens) ? promptTokens : 0
+  const completion = Number.isFinite(completionTokens) ? completionTokens : 0
+  const totalRaw = Number(raw.totalTokens ?? raw.total_tokens)
+  return {
+    promptTokens: prompt,
+    completionTokens: completion,
+    totalTokens: Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : prompt + completion,
+  }
+}
+
 export function parseArenaStreamLine(rawLine) {
   const line = normalizeStreamLine(rawLine)
   if (!line || line === "[DONE]") return []
@@ -198,7 +216,8 @@ export function parseArenaStreamLine(rawLine) {
   if (line.startsWith("ad:")) {
     try {
       const meta = JSON.parse(line.slice(3))
-      return [{ kind: "finish", value: meta?.finishReason || "stop" }]
+      const usage = normalizeArenaUsage(meta?.usage)
+      return [{ kind: "finish", value: meta?.finishReason || "stop", ...(usage ? { usage } : {}) }]
     } catch {
       return [{ kind: "finish", value: "stop" }]
     }

@@ -312,7 +312,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           type: "boolean",
           default: true,
           label: "工具调用桥接 (Tool Bridge)",
-          description: "通过 <client_tool_call> 流式桥接 OpenAI/Anthropic 工具调用（供 Claude Code / OpenCode 使用）。",
+          description: "通过 <client_tool_call> 流式桥接 OpenAI/Anthropic 工具调用（含 Magpie 转换后的 Codex custom/namespace 工具）。",
         },
         {
           key: "battle_free",

@@ -1,9 +1,13 @@
 import crypto from "node:crypto"
 
-const OPEN_TAG = "<client_tool_call>"
-const CLOSE_TAG = "</client_tool_call>"
-const KNOWN_TAGS = ["client_tool_call"]
+const TAG_PAIRS = [
+  { open: "<client_tool_call>", close: "</client_tool_call>", name: "client_tool_call" },
+  { open: "<tool_call>", close: "</tool_call>", name: "tool_call" },
+  { open: "<function_call>", close: "</function_call>", name: "function_call" },
+]
+const KNOWN_TAGS = TAG_PAIRS.map((t) => t.name)
 const MAX_HOLD_LEN = 4096
+const MAX_TOOL_DESCRIPTION_CHARS = 12000
 
 function normalizeToolDef(tool) {
   if (!tool || typeof tool !== "object") return null
@@ -33,24 +37,26 @@ export function normalizeTools(tools) {
 }
 
 export function buildToolPromptSection(tools, toolChoice) {
+  if (typeof toolChoice === "string" && toolChoice.trim().toLowerCase() === "none") return ""
   const list = normalizeTools(tools)
   if (list.length === 0) return ""
 
   const lines = [
     "<client_tools>",
-    "You have access to the following client tools. When you need to call a tool, emit a JSON object inside <client_tool_call>...</client_tool_call> with keys `name` and `arguments` (an object). Do not wrap tool calls in markdown code fences.",
+    "The following client tools ARE available to you in this session. Use them whenever they help complete the user's request. Never claim a listed tool is unavailable or that you do not have access to it.",
+    "To call one or more tools, emit each call as a JSON object inside <client_tool_call>...</client_tool_call> with keys `name` and `arguments` (an object matching the schema below). Do not wrap tool calls in markdown code fences. Emit several <client_tool_call> blocks in one reply to call multiple tools.",
     'Example: <client_tool_call>{"name":"get_weather","arguments":{"city":"Tokyo"}}</client_tool_call>',
     "",
   ]
 
   if (toolChoice) {
-    if (typeof toolChoice === "string" && toolChoice === "required") {
+    if (typeof toolChoice === "string" && (toolChoice === "required" || toolChoice === "any")) {
       lines.push("Rule: You MUST call at least one tool in this response.")
     } else if (typeof toolChoice === "object") {
       const kind = String(toolChoice.type || "")
       const forcedName = toolChoice.name || toolChoice.function?.name
       if ((kind === "tool" || kind === "function") && forcedName) {
-        lines.push(`Rule: Call the tool \`${forcedName}\` in this response.`)
+        lines.push(`Rule: You MUST call the tool \`${forcedName}\` in this response, and no other tool.`)
       } else if (kind === "any" || kind === "required") {
         lines.push("Rule: You MUST call at least one tool in this response.")
       }
@@ -58,20 +64,42 @@ export function buildToolPromptSection(tools, toolChoice) {
   }
 
   for (const t of list) {
-    const desc = t.description ? ` — ${t.description.slice(0, 300)}` : ""
+    const rawDesc = String(t.description || "")
+    const desc =
+      rawDesc.length > MAX_TOOL_DESCRIPTION_CHARS
+        ? `${rawDesc.slice(0, MAX_TOOL_DESCRIPTION_CHARS)}\n…(description truncated)`
+        : rawDesc
     const schemaJson = JSON.stringify(t.schema || {})
-    lines.push(`- ${t.name}${desc}`)
+    lines.push(`- ${t.name}${desc ? ` — ${desc}` : ""}`)
     lines.push(`  schema: ${schemaJson}`)
   }
   lines.push("</client_tools>")
   return lines.join("\n")
 }
 
-function parseCallPayload(rawBody, allowedNames) {
-  const text = String(rawBody || "").trim()
-  if (!text) return null
+function parseJsonLoose(text) {
   try {
-    const parsed = JSON.parse(text)
+    return JSON.parse(text)
+  } catch {
+    const start = text.indexOf("{")
+    const end = text.lastIndexOf("}")
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(text.slice(start, end + 1))
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+}
+
+function parseCallPayload(rawBody, allowedNames) {
+  let text = String(rawBody || "").trim()
+  if (!text) return null
+  text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
+  try {
+    const parsed = parseJsonLoose(text)
     if (!parsed || typeof parsed !== "object") return null
     const name = String(parsed.name || parsed.tool || "").trim()
     if (!name) return null
@@ -126,7 +154,7 @@ function canStillBecomeOpenTag(tail) {
 export function createToolCallSplitter(allowedToolNames = []) {
   const allowedSet = new Set(allowedToolNames || [])
   let buffer = ""
-  let inCall = false
+  let activePair = null
 
   function push(delta) {
     if (!delta) return []
@@ -134,18 +162,26 @@ export function createToolCallSplitter(allowedToolNames = []) {
     const out = []
 
     while (buffer.length > 0) {
-      if (!inCall) {
-        const openIdx = buffer.indexOf(OPEN_TAG)
-        if (openIdx !== -1) {
+      if (!activePair) {
+        let openIdx = -1
+        let openPair = null
+        for (const pair of TAG_PAIRS) {
+          const idx = buffer.indexOf(pair.open)
+          if (idx !== -1 && (openIdx === -1 || idx < openIdx)) {
+            openIdx = idx
+            openPair = pair
+          }
+        }
+        if (openPair) {
           if (openIdx > 0) {
             out.push({ type: "text", text: buffer.slice(0, openIdx) })
           }
-          buffer = buffer.slice(openIdx + OPEN_TAG.length)
-          inCall = true
+          buffer = buffer.slice(openIdx + openPair.open.length)
+          activePair = openPair
           continue
         }
 
-        // Check if buffer ends with a partial `<...` that can still become `<client_tool_call>`
+        // Check if buffer ends with a partial `<...` that can still become a known open tag
         const lastLt = buffer.lastIndexOf("<")
         if (lastLt !== -1) {
           const tail = buffer.slice(lastLt + 1)
@@ -162,16 +198,17 @@ export function createToolCallSplitter(allowedToolNames = []) {
         buffer = ""
         break
       } else {
-        const closeIdx = buffer.indexOf(CLOSE_TAG)
+        const closeIdx = buffer.indexOf(activePair.close)
         if (closeIdx !== -1) {
           const body = buffer.slice(0, closeIdx)
-          buffer = buffer.slice(closeIdx + CLOSE_TAG.length)
-          inCall = false
+          buffer = buffer.slice(closeIdx + activePair.close.length)
+          const pair = activePair
+          activePair = null
           const call = parseCallPayload(body, allowedSet)
           if (call) {
             out.push({ type: "tool_call", call })
           } else {
-            out.push({ type: "text", text: `${OPEN_TAG}${body}${CLOSE_TAG}` })
+            out.push({ type: "text", text: `${pair.open}${body}${pair.close}` })
           }
           continue
         }
@@ -185,9 +222,9 @@ export function createToolCallSplitter(allowedToolNames = []) {
 
   function flush() {
     if (!buffer) return []
-    const remaining = inCall ? `${OPEN_TAG}${buffer}` : buffer
+    const remaining = activePair ? `${activePair.open}${buffer}` : buffer
     buffer = ""
-    inCall = false
+    activePair = null
     return remaining ? [{ type: "text", text: remaining }] : []
   }
 

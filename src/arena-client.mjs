@@ -17,6 +17,100 @@ export const POST_EVALUATION_PATH = "/nextjs-api/stream/post-to-evaluation"
 
 const MAX_SESSIONS = 128
 const CHROMIUM_COOLDOWN_MS = 5 * 60 * 1000
+const MAX_ATTACHMENTS = 10
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+const MAX_TOTAL_ATTACHMENT_BYTES = 40 * 1024 * 1024
+const ATTACHMENT_SIGNED_URL_TTL_MS = 30 * 60 * 1000
+const MAX_ATTACHMENT_CACHE = 64
+const IMAGE_EXTENSIONS = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/svg+xml": "svg",
+  "image/bmp": "bmp",
+  "image/avif": "avif",
+}
+
+function extractImageRefsFromContent(content, out) {
+  if (!Array.isArray(content)) return
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue
+    if (block.type === "image_url") {
+      const raw = block.image_url
+      const url = typeof raw === "string" ? raw : raw?.url
+      if (url) out.push({ url: String(url) })
+    } else if (block.type === "input_image") {
+      const raw = block.image_url ?? block.url
+      const url = typeof raw === "string" ? raw : raw?.url
+      if (url) out.push({ url: String(url) })
+    } else if (block.type === "image") {
+      const src = block.source && typeof block.source === "object" ? block.source : null
+      if (src?.type === "base64" && src.data) {
+        out.push({ data: String(src.data), mimeType: String(src.media_type || src.mime_type || "image/png") })
+      } else if (src?.type === "url" && src.url) {
+        out.push({ url: String(src.url) })
+      } else if (typeof block.image_url === "string") {
+        out.push({ url: block.image_url })
+      } else if (block.image_url?.url) {
+        out.push({ url: String(block.image_url.url) })
+      }
+    } else if (block.type === "tool_result" && block.content) {
+      extractImageRefsFromContent(block.content, out)
+    }
+  }
+}
+
+function collectImageRefs(messages) {
+  const out = []
+  for (const m of messages || []) {
+    if (!m || typeof m !== "object") continue
+    if (m.role === "system" || m.role === "developer") continue
+    extractImageRefsFromContent(m.content, out)
+  }
+  return out
+}
+
+function parseDataUrl(url) {
+  const match = /^data:([^;,]*)((?:;[^,]*)*?),(.*)$/s.exec(String(url || ""))
+  if (!match) return null
+  const meta = match[2] || ""
+  const mimeType = (match[1] || "application/octet-stream").trim().toLowerCase()
+  const isBase64 = /;base64(?:;|$)/i.test(meta)
+  try {
+    const bytes = isBase64
+      ? Buffer.from(match[3] || "", "base64")
+      : Buffer.from(decodeURIComponent(match[3] || ""), "utf8")
+    return { mimeType, bytes }
+  } catch {
+    return null
+  }
+}
+
+function extensionForMime(mimeType) {
+  const clean = String(mimeType || "").toLowerCase().split(";")[0].trim()
+  if (IMAGE_EXTENSIONS[clean]) return IMAGE_EXTENSIONS[clean]
+  const sub = clean.split("/")[1] || "img"
+  return sub.replace(/[^a-z0-9]/gi, "") || "img"
+}
+
+function toOpenAIUsage(usage) {
+  const prompt = Number(usage?.promptTokens) || 0
+  const completion = Number(usage?.completionTokens) || 0
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: Number(usage?.totalTokens) || prompt + completion,
+  }
+}
+
+function toAnthropicUsage(usage) {
+  return {
+    input_tokens: Number(usage?.promptTokens) || 0,
+    output_tokens: Number(usage?.completionTokens) || 0,
+  }
+}
 
 function extractTextFromContent(content) {
   if (typeof content === "string") return content
@@ -149,6 +243,7 @@ export function createArenaClient({
 } = {}) {
   const baseOrigin = String(origin || ARENA_ORIGIN).replace(/\/+$/, "")
   const sessions = new Map()
+  const attachmentCache = new Map()
 
   function rememberSession(key, entry) {
     if (sessions.size >= MAX_SESSIONS) {
@@ -243,6 +338,224 @@ export function createArenaClient({
     return resp
   }
 
+  async function postArenaApi(pathname, jsonBody, { authState, signal }) {
+    const url = `${baseOrigin}${pathname}`
+    const mode = String(getTransportMode?.() || "auto").toLowerCase()
+    const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
+    const chromium = useChromium ? getChromiumTransport?.() : null
+    const body = JSON.stringify(jsonBody ?? {})
+    if (chromium) {
+      try {
+        await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
+        const resp = await chromium.fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body,
+          signal,
+        })
+        if (!resp.ok) {
+          const text = await resp.text().catch(() => "")
+          throw new Error(
+            `arena.ai ${pathname} failed (${resp.status})${text ? `: ${text.slice(0, 160)}` : ""}`,
+          )
+        }
+        return await resp.json()
+      } catch (err) {
+        if (mode !== "auto" || signal?.aborted) throw err
+        chromiumCooldownUntil = Date.now() + CHROMIUM_COOLDOWN_MS
+      }
+    }
+    const headers = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Origin: baseOrigin,
+      Referer: `${baseOrigin}/?mode=direct`,
+      "User-Agent": userAgent,
+    }
+    const cookieHeader = buildArenaCookieHeader(authState.token, authState.extraCookies || {})
+    if (cookieHeader) headers.Cookie = cookieHeader
+    const init = { method: "POST", headers, body, signal }
+    let resp = await fetchImpl(url, init)
+    if (
+      fetchImpl === globalThis.fetch &&
+      !hasProxyEnv() &&
+      resp.status === 403 &&
+      String(resp.headers.get("content-type") || "").toLowerCase().includes("text/html")
+    ) {
+      const preview = await resp.text().catch(() => "")
+      if (isCloudflareChallenge(resp.status, resp.headers.get("content-type"), preview)) {
+        resp = await fetchViaNodeHttp(url, init)
+      } else {
+        resp = new Response(preview, { status: resp.status, headers: resp.headers })
+      }
+    }
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "")
+      throw new Error(
+        `arena.ai ${pathname} failed (${resp.status})${text ? `: ${text.slice(0, 160)}` : ""}`,
+      )
+    }
+    return await resp.json()
+  }
+
+  async function loadImageBytes(ref, { chromium, signal }) {
+    if (ref.data) {
+      const mimeType = String(ref.mimeType || "image/png").toLowerCase()
+      const bytes = Buffer.from(String(ref.data), "base64")
+      if (!bytes.length) throw new Error("empty image data")
+      return { bytes, mimeType: mimeType.startsWith("image/") ? mimeType : "image/png" }
+    }
+    const url = String(ref.url || "")
+    if (!url) throw new Error("image reference has no URL")
+    const dataUrl = parseDataUrl(url)
+    if (dataUrl) {
+      if (!dataUrl.bytes.length) throw new Error("empty image data")
+      return {
+        bytes: dataUrl.bytes,
+        mimeType: dataUrl.mimeType.startsWith("image/") ? dataUrl.mimeType : "image/png",
+      }
+    }
+    let resp = null
+    let lastErr = null
+    try {
+      resp = await fetchImpl(url, { method: "GET", signal })
+      if (!resp.ok) throw new Error(`image download failed (${resp.status})`)
+    } catch (err) {
+      lastErr = err
+      resp = null
+    }
+    if (!resp && chromium) {
+      try {
+        resp = await chromium.fetch(url, { method: "GET", signal })
+        if (!resp.ok) throw new Error(`image download failed (${resp.status})`)
+      } catch (err) {
+        lastErr = err
+        resp = null
+      }
+    }
+    if (!resp) throw lastErr || new Error("image download failed")
+    const bytes = Buffer.from(await resp.arrayBuffer())
+    if (!bytes.length) throw new Error("empty image data")
+    const headerType = String(resp.headers?.get?.("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase()
+    return { bytes, mimeType: headerType.startsWith("image/") ? headerType : "image/png" }
+  }
+
+  async function uploadArenaImage(img, { authState, signal }) {
+    const hash = crypto.createHash("sha256").update(img.bytes).digest("hex")
+    const now = Date.now()
+    let entry = attachmentCache.get(hash)
+    if (!entry) {
+      const fileName = `image-${hash.slice(0, 12)}.${extensionForMime(img.mimeType)}`
+      const gen = await postArenaApi(
+        "/api/storage/generate-upload-url",
+        { fileName, contentType: img.mimeType },
+        { authState, signal },
+      )
+      if (!gen?.uploadUrl || !gen?.key) throw new Error("arena.ai did not return an upload URL")
+      const putResp = await fetchImpl(gen.uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": img.mimeType },
+        body: img.bytes,
+        signal,
+      })
+      if (!putResp.ok) throw new Error(`image upload failed (${putResp.status})`)
+      entry = { key: gen.key, name: gen.key, contentType: img.mimeType, url: "", signedAt: 0 }
+      if (attachmentCache.size >= MAX_ATTACHMENT_CACHE) {
+        const oldest = attachmentCache.keys().next().value
+        if (oldest !== undefined) attachmentCache.delete(oldest)
+      }
+      attachmentCache.set(hash, entry)
+    }
+    if (!entry.url || now - entry.signedAt > ATTACHMENT_SIGNED_URL_TTL_MS) {
+      const signed = await postArenaApi(
+        "/api/storage/get-signed-url",
+        { key: entry.key },
+        { authState, signal },
+      )
+      if (!signed?.url) throw new Error("arena.ai did not return a signed URL")
+      entry.url = String(signed.url)
+      entry.signedAt = now
+    }
+    return { name: entry.name, contentType: entry.contentType, url: entry.url }
+  }
+
+  async function prepareAttachments(imageRefs, { authState, model, signal }) {
+    const attachments = []
+    const notes = []
+    if (!imageRefs || imageRefs.length === 0) return { attachments, notes }
+    if (model && model.attachment === false) {
+      notes.push(`[${imageRefs.length} image(s) omitted: ${model.id} does not accept image input]`)
+      return { attachments, notes }
+    }
+    const seen = new Set()
+    const unique = []
+    for (const ref of imageRefs) {
+      let approxBytes = 0
+      if (ref.data) {
+        approxBytes = Math.floor(String(ref.data).length * 3 / 4)
+      } else if (typeof ref.url === "string" && ref.url.startsWith("data:")) {
+        const comma = ref.url.indexOf(",")
+        if (comma !== -1) approxBytes = Math.floor((ref.url.length - comma - 1) * 3 / 4)
+      }
+      if (approxBytes > MAX_ATTACHMENT_BYTES) {
+        notes.push(
+          `[Image omitted: image is about ${(approxBytes / (1024 * 1024)).toFixed(1)} MB (arena.ai limit is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB)]`,
+        )
+        continue
+      }
+      const source = ref.data ? `${ref.mimeType || ""}:${ref.data}` : String(ref.url || "")
+      if (!source) continue
+      const key = crypto.createHash("sha256").update(source).digest("hex")
+      if (seen.has(key)) continue
+      seen.add(key)
+      unique.push(ref)
+    }
+    const kept = unique.slice(-MAX_ATTACHMENTS)
+    if (unique.length > kept.length) {
+      notes.push(
+        `[${unique.length - kept.length} older image(s) omitted: arena.ai allows at most ${MAX_ATTACHMENTS} attachments per message]`,
+      )
+    }
+    const mode = String(getTransportMode?.() || "auto").toLowerCase()
+    const useChromium = mode !== "node" && (mode !== "auto" || Date.now() >= chromiumCooldownUntil)
+    const chromium = useChromium ? getChromiumTransport?.() : null
+    let totalBytes = 0
+    for (const ref of kept) {
+      try {
+        let approxBytes = 0
+        if (ref.data) {
+          approxBytes = Math.floor(String(ref.data).length * 3 / 4)
+        } else if (typeof ref.url === "string" && ref.url.startsWith("data:")) {
+          const comma = ref.url.indexOf(",")
+          if (comma !== -1) approxBytes = Math.floor((ref.url.length - comma - 1) * 3 / 4)
+        }
+        if (approxBytes > 0 && totalBytes + approxBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+          throw new Error("total image size limit exceeded")
+        }
+        const img = await loadImageBytes(ref, { chromium, signal })
+        if (!img.mimeType.startsWith("image/")) {
+          throw new Error(`unsupported attachment type ${img.mimeType}`)
+        }
+        if (img.bytes.length > MAX_ATTACHMENT_BYTES) {
+          throw new Error(
+            `image is ${(img.bytes.length / (1024 * 1024)).toFixed(1)} MB (arena.ai limit is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB)`,
+          )
+        }
+        if (totalBytes + img.bytes.length > MAX_TOTAL_ATTACHMENT_BYTES) {
+          throw new Error("total image size limit exceeded")
+        }
+        totalBytes += img.bytes.length
+        attachments.push(await uploadArenaImage(img, { authState, signal }))
+      } catch (err) {
+        notes.push(`[Image omitted: ${redactSecrets(err?.message || String(err || "upload failed"))}]`)
+      }
+    }
+    return { attachments, notes }
+  }
+
   /**
    * Executes one Arena evaluation request and returns `{ firstEvents, iterator, sessionInfo, model }`
    * or an error `Response`. Waiting for the first event guarantees we never return HTTP 200 SSE
@@ -262,8 +575,12 @@ export function createArenaClient({
       ? await modelCatalog.resolveModel(requestedModel, { providerId, signal })
       : { id: requestedModel || "claude-opus-5.5-high", upstreamId: requestedModel || "claude-opus-5.5-high", modality: "chat" }
 
-    const toolBridgeOn = Boolean(getToolBridgeEnabled?.()) && Array.isArray(tools) && tools.length > 0
-    const normalizedTools = toolBridgeOn ? normalizeTools(tools) : []
+    const toolChoiceNone =
+      typeof toolChoice === "string" && toolChoice.trim().toLowerCase() === "none"
+    const normalizedTools =
+      Array.isArray(tools) && !toolChoiceNone ? normalizeTools(tools) : []
+    const toolBridgeOn =
+      Boolean(getToolBridgeEnabled?.()) && normalizedTools.length > 0 && !toolChoiceNone
     const toolSection = toolBridgeOn ? buildToolPromptSection(tools, toolChoice) : ""
     const nonSystemMessages = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
 
@@ -291,13 +608,20 @@ export function createArenaClient({
       }
     }
 
+    const imageRefs = collectImageRefs(nonSystemMessages)
+    const hasImages = imageRefs.length > 0
+    const preparedAttachments = hasImages
+      ? await prepareAttachments(imageRefs, { authState, model, signal })
+      : { attachments: [], notes: [] }
+
     const accountKey = authState.accountId || crypto.createHash("sha256").update(authState.token).digest("hex").slice(0, 12)
     const sessionKey = makeSessionKey({ accountKey, modelId: model.id, messages: nonSystemMessages })
     const existingSession = sessions.get(sessionKey)
     const canReuseSession =
       Boolean(existingSession) &&
       nonSystemMessages.length > existingSession.messageCount &&
-      !toolBridgeOn // Re-send full context when tool definitions may change between turns
+      !toolBridgeOn && // Re-send full context when tool definitions may change between turns
+      !hasImages // Attachments belong to the current message; always resend the full context
 
     const buildAttempt = (freshIds = false) => {
       const useExisting = canReuseSession && !freshIds
@@ -311,9 +635,21 @@ export function createArenaClient({
         ? `${baseOrigin}${POST_EVALUATION_PATH}/${convId}`
         : `${baseOrigin}${CREATE_EVALUATION_PATH}`
 
-      const prompt = useExisting
+      let prompt = useExisting
         ? buildFollowUpPrompt(nonSystemMessages)
         : buildFullPrompt({ systemText, messages: nonSystemMessages, toolSection })
+      if (preparedAttachments.notes.length > 0) {
+        const noteText = preparedAttachments.notes.join("\n")
+        prompt = prompt ? `${prompt}\n\n${noteText}` : noteText
+      }
+      if (!prompt.trim() && preparedAttachments.attachments.length > 0) {
+        prompt = "Analyze the attached image(s)."
+      }
+      if (toolBridgeOn && toolSection) {
+        const reminder =
+          'Tool reminder: the <client_tools> listed in the system instructions are available in this session. To call a tool, emit <client_tool_call>{"name":"...","arguments":{...}}</client_tool_call>.'
+        prompt = prompt ? `${prompt}\n\n${reminder}` : reminder
+      }
 
       const payload = {
         id: convId,
@@ -323,7 +659,7 @@ export function createArenaClient({
         modelAMessageId: uuid7(),
         userMessage: {
           content: prompt,
-          experimental_attachments: [],
+          experimental_attachments: preparedAttachments.attachments,
           metadata: {},
         },
         modality: model.modality || "chat",
@@ -481,6 +817,7 @@ export function createArenaClient({
       const encoder = new TextEncoder()
       let toolCallIdx = 0
       let sawToolCall = false
+      let finishUsage = null
       const citations = []
 
       const emitChunk = (controller, delta, finishReason = null) => {
@@ -525,6 +862,8 @@ export function createArenaClient({
             }
           } else if (evt.kind === "citation") {
             citations.push(...evt.value)
+          } else if (evt.kind === "finish" && evt.usage) {
+            finishUsage = evt.usage
           }
         }
       }
@@ -547,6 +886,17 @@ export function createArenaClient({
             const footer = formatCitationsFooter(citations)
             if (footer) emitChunk(controller, { content: footer })
             emitChunk(controller, {}, sawToolCall ? "tool_calls" : "stop")
+            if (finishUsage && body?.stream_options?.include_usage) {
+              const usageChunk = {
+                id: completionId,
+                object: "chat.completion.chunk",
+                created,
+                model: model.id,
+                choices: [],
+                usage: toOpenAIUsage(finishUsage),
+              }
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(usageChunk)}\n\n`))
+            }
             controller.enqueue(encoder.encode("data: [DONE]\n\n"))
             controller.close()
           } catch (err) {
@@ -569,6 +919,7 @@ export function createArenaClient({
     let reasoning = ""
     const toolCalls = []
     const citations = []
+    let finishUsage = null
 
     const consume = (evts) => {
       for (const evt of evts) {
@@ -583,6 +934,7 @@ export function createArenaClient({
             content += evt.value
           }
         } else if (evt.kind === "citation") citations.push(...evt.value)
+        else if (evt.kind === "finish" && evt.usage) finishUsage = evt.usage
       }
     }
 
@@ -627,7 +979,7 @@ export function createArenaClient({
             finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
           },
         ],
-        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        usage: toOpenAIUsage(finishUsage),
       }),
       {
         status: 200,
@@ -661,6 +1013,7 @@ export function createArenaClient({
       let blockIndex = 0
       let openBlockType = null
       let sawToolUse = false
+      let finishUsage = null
       const citations = []
 
       const sendEvent = (controller, eventName, data) => {
@@ -744,6 +1097,8 @@ export function createArenaClient({
             }
           } else if (evt.kind === "citation") {
             citations.push(...evt.value)
+          } else if (evt.kind === "finish" && evt.usage) {
+            finishUsage = evt.usage
           }
         }
       }
@@ -795,7 +1150,9 @@ export function createArenaClient({
             sendEvent(controller, "message_delta", {
               type: "message_delta",
               delta: { stop_reason: sawToolUse ? "tool_use" : "end_turn", stop_sequence: null },
-              usage: { output_tokens: 0 },
+              usage: finishUsage
+                ? toAnthropicUsage(finishUsage)
+                : { output_tokens: 0 },
             })
             sendEvent(controller, "message_stop", { type: "message_stop" })
             controller.close()
@@ -819,6 +1176,7 @@ export function createArenaClient({
     let thinking = ""
     const toolUses = []
     const citations = []
+    let finishUsage = null
 
     const consume = (evts) => {
       for (const evt of evts) {
@@ -833,6 +1191,7 @@ export function createArenaClient({
             text += evt.value
           }
         } else if (evt.kind === "citation") citations.push(...evt.value)
+        else if (evt.kind === "finish" && evt.usage) finishUsage = evt.usage
       }
     }
 
@@ -865,7 +1224,7 @@ export function createArenaClient({
         content: contentBlocks,
         stop_reason: toolUses.length > 0 ? "tool_use" : "end_turn",
         stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 },
+        usage: toAnthropicUsage(finishUsage),
       }),
       {
         status: 200,

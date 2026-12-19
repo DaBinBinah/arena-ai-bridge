@@ -14,8 +14,9 @@
   3. **手动粘贴 Cookie / Token**：支持整段 `Cookie` 头、`.0/.1` 分片、Cookie-Editor JSON、DevTools Cookies 表格（`名称<TAB>值`）自动合并，自动拦截残缺单片。Cookie 会话的 access_token 约 1 小时过期；过期时插件会像浏览器一样请求 arena.ai 服务端自动续期并保存新的 `arena-auth-prod-v1.0/.1` 分片，续期失败才给出明确提示（可选设置 `ARENA_SUPABASE_ANON_KEY` 作为直连 Supabase 续期的备用）。
 - **全量实时模型目录**：动态拉取 `https://arena.ai/nextjs-api/model-catalog`（text / code / image / search / video / document 分区）。
 - **Battle-Free UUIDv7**：移植 Arena 的 `seedrandom` (ARC4) 寻址算法，默认寻找连续 80 轮不触发 `direct-battle` 盲测的会话 ID。
-- **完整流式协议解析**：支持 `ag:`（思考）、`a0:`（正文）、`a2:/ak:`（图片/视频）、`ac:`（引用来源）、`a3:`（首事件错误直接映射 HTTP 401/429/503，方便 Magpie 路由回落）。
-- **流式工具调用桥接（`tool_bridge`）**：内置 `<client_tool_call>` 跨分片安全切分器，支持 OpenAI 与 Anthropic 双协议。
+- **完整流式协议解析**：支持 `ag:`（思考）、`a0:`（正文）、`a2:/ak:`（图片/视频）、`ac:`（引用来源）、`a3:`（首事件错误直接映射 HTTP 401/429/503，方便 Magpie 路由回落），并解析 `ad:` 结束事件中的 token 用量回填 OpenAI / Anthropic `usage`（支持 `stream_options.include_usage`）。
+- **图片 / 视觉输入**：自动识别 OpenAI `image_url` / `input_image` 与 Anthropic `image` 块（data URL 或 http(s) URL），上传到 arena.ai 存储并作为 `experimental_attachments` 发送；按内容哈希去重并缓存签名 URL，单图上限 15MB、单条消息最多 10 张（超出部分会在提示中注明省略）。
+- **流式工具调用桥接（`tool_bridge`）**：内置 `<client_tool_call>` 跨分片安全切分器，支持 OpenAI 与 Anthropic 双协议；保留完整工具描述与 JSON Schema，支持并行工具调用、`tool_choice` 约束，并兼容 Magpie 转换后的 Codex `custom` / `namespace` 工具。
 
 ## 安装（Magpie）
 

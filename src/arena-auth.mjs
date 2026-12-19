@@ -579,8 +579,40 @@ export function createArenaAuthClient({
     return null
   }
 
+  /**
+   * Renews a cookie session the way the browser does: arena.ai's Next.js server refreshes
+   * the Supabase session itself and returns fresh `arena-auth-prod-v1.0/.1` chunks in
+   * Set-Cookie on an authenticated request (e.g. GET /api/me). No Supabase anon key needed.
+   */
+  async function refreshViaArenaServer({ token, extraCookies = {}, signal } = {}) {
+    const cleanToken = String(token || "").trim()
+    if (!cleanToken) return null
+    const cookieHeader = buildArenaCookieHeader(cleanToken, extraCookies || {})
+    const resp = await doFetch(`${baseOrigin}/api/me`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json, text/plain, */*",
+        Cookie: cookieHeader,
+        Origin: baseOrigin,
+        Referer: `${baseOrigin}/`,
+        "User-Agent": userAgent,
+      },
+      signal,
+    })
+    if (!resp.ok) return null
+    const refreshed = parseSetCookieHeaders(extractSetCookies(resp.headers))
+    if (!refreshed.token || refreshed.token === cleanToken) return null
+    return {
+      token: refreshed.token,
+      expiresAt: extractAuthExpiryMs(refreshed.token) || Date.now() + 55 * 60 * 1000,
+      accountId: extractAccountId(refreshed.token),
+      extraCookies: { ...(extraCookies || {}), ...(refreshed.extraCookies || {}) },
+    }
+  }
+
   return {
     signInWithEmail,
     refreshSession,
+    refreshViaArenaServer,
   }
 }

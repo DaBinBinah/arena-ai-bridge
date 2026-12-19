@@ -186,14 +186,28 @@ export function createArenaProviderHooks(input = {}, options = {}) {
     }
 
     const task = (async () => {
-      const refreshed = await authClient.refreshSession({
-        token: cred.token,
-        email: cred.email,
-        password: cred.password,
-        extraCookies: cred.extraCookies,
-        supabaseAnonKey: getSupabaseAnonKey(),
-        signal,
-      })
+      // Cookie-only sessions renew the way the browser does: arena.ai's server refreshes
+      // the session and returns new chunks in Set-Cookie (no Supabase anon key needed).
+      let refreshed = null
+      if (cred.authType === "api" && !(cred.email && cred.password)) {
+        refreshed = await authClient
+          .refreshViaArenaServer({
+            token: cred.token,
+            extraCookies: cred.extraCookies,
+            signal,
+          })
+          .catch(() => null)
+      }
+      if (!refreshed?.token) {
+        refreshed = await authClient.refreshSession({
+          token: cred.token,
+          email: cred.email,
+          password: cred.password,
+          extraCookies: cred.extraCookies,
+          supabaseAnonKey: getSupabaseAnonKey(),
+          signal,
+        })
+      }
       if (!refreshed?.token) return null
       memRotated.set(lockKey, refreshed)
       await persistRefreshedAuth(cred, refreshed)
@@ -250,7 +264,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       if (activeToken && activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires) {
         throw new Error(
           cred.authType === "api"
-            ? "Arena cookie session expired and could not be refreshed automatically. Paste a fresh arena-auth-prod-v1 cookie, or set ARENA_SUPABASE_ANON_KEY to enable refresh_token renewal."
+            ? "Arena cookie session expired and could not be renewed (arena.ai server refresh failed). Paste a fresh arena-auth-prod-v1 cookie, or set ARENA_SUPABASE_ANON_KEY to enable refresh_token renewal."
             : "Arena session expired and could not be refreshed. Sign in again via Browser Login or Email/Password.",
         )
       }

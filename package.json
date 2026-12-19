@@ -1,0 +1,63 @@
+{
+  "name": "arena-bridge",
+  "version": "0.1.0",
+  "description": "Magpie / OpenCode Provider 插件：通过内置后台 Chromium 传输层直连 arena.ai Evaluation API（支持浏览器一键登录、邮箱密码/Cookie 登录、全量模型目录、Battle-Free UUIDv7、流式工具调用桥接与独立 OpenAI/Anthropic 网关）",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "arena-bridge-api": "bin/arena-bridge-api.mjs",
+    "arena-bridge-doctor": "bin/arena-bridge-doctor.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bin/",
+    "src/",
+    "assets/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "arena",
+    "arena-bridge",
+    "arena-ai",
+    "lmarena",
+    "opencode",
+    "opencode-plugin",
+    "plugin",
+    "magpie",
+    "magpie-plugin",
+    "provider",
+    "openai",
+    "anthropic"
+  ],
+  "author": {
+    "name": "binbin ye",
+    "url": "https://x.com/yedabinbinah"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DaBinBinah/arena-bridge.git"
+  },
+  "homepage": "https://github.com/DaBinBinah/arena-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/DaBinBinah/arena-bridge/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "api": "node bin/arena-bridge-api.mjs",
+    "doctor": "node bin/arena-bridge-doctor.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Arena Bridge",
+    "maxConcurrency": 2,
+    "summary": {
+      "zh": "非官方，走 arena.ai 网页私有接口，Arena 账号风险自负：通过浏览器一键登录、邮箱密码或粘贴分片 Cookie 接入自己的 arena.ai 账号，内置后台 Chromium 传输层自动处理 Cloudflare 与 reCAPTCHA v3，提供全量模型、Battle-Free 会话、推理/生图/引用解析与流式工具桥接。",
+      "en": "Unofficial, through arena.ai's web evaluation API — your Arena account is at your own risk: connect your own arena.ai account via one-click browser login, email/password, or chunked cookie, using a built-in background Chromium transport for Cloudflare and reCAPTCHA v3 with live model catalog, battle-free sessions, reasoning/media/citation parsing, and streaming tool bridging."
+    },
+    "icon": "data:image/png;base64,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"
+  }
+}

@@ -1,0 +1,512 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import * as pluginModule from "../index.mjs"
+import {
+  ARENA_AUTH_COOKIE_CHUNK_SIZE,
+  buildArenaCookieHeader,
+  decodeArenaAuthSessionToken,
+  encodeArenaAuthSessionToken,
+  formatArenaAuthCookiePairs,
+  isTruncatedArenaAuthToken,
+  normalizeArenaAuthInput,
+  redactSecrets,
+} from "../src/arena-auth.mjs"
+import { createArenaClient } from "../src/arena-client.mjs"
+import { createModelCatalog, normalizeModelId } from "../src/arena-models.mjs"
+import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
+import { createToolCallSplitter } from "../src/tool-bridge.mjs"
+import { countSafeDirectBattleTurns, pickDirectBattleSafeSessionId, uuid7 } from "../src/uuid7.mjs"
+import { createStandaloneApiServer } from "../bin/arena-bridge-api.mjs"
+
+function makeFakeSessionToken(overrides = {}) {
+  const payload = {
+    access_token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJleHAiOjQxMDI0NDQ4MDB9.sig",
+    refresh_token: "rt_fake_12345",
+    expires_at: 4102444800,
+    user: { id: "user-1", email: "test@example.com" },
+    ...overrides,
+  }
+  return encodeArenaAuthSessionToken(payload)
+}
+
+function makeLongSessionToken() {
+  return makeFakeSessionToken({ padding: "x".repeat(ARENA_AUTH_COOKIE_CHUNK_SIZE + 500) })
+}
+
+test("1. Export contract: index.mjs exports ONLY functions", () => {
+  const keys = Object.keys(pluginModule)
+  assert.ok(keys.length >= 1)
+  for (const key of keys) {
+    assert.equal(typeof pluginModule[key], "function", `Export "${key}" must be a function`)
+  }
+})
+
+test("2. Option keys match Magpie regex and toggle dynamically per request", async () => {
+  const optKeyRe = /^[a-z0-9_-]{1,40}$/
+  let toolBridgeOpt = true
+  const capturedBodies = []
+
+  const fakeFetch = async (url, init) => {
+    if (String(url).includes("/model-catalog")) {
+      return new Response(
+        JSON.stringify([{ arena: "text", models: [{ id: "m-1", publicName: "claude-opus-5.5-high" }] }]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    capturedBodies.push(JSON.parse(init.body))
+    return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    })
+  }
+
+  const hooks = createArenaProviderHooks(
+    {
+      magpie: {
+        option: (_provider, key) => (key === "tool_bridge" ? toolBridgeOpt : undefined),
+      },
+    },
+    { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+
+  for (const opt of hooks.auth.options) {
+    assert.match(opt.key, optKeyRe, `Option key ${opt.key} must be snake_case`)
+  }
+
+  const token = makeFakeSessionToken()
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: token }))
+
+  const reqBody = {
+    model: "arena/claude-opus-5.5-high",
+    stream: false,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object" } } }],
+  }
+
+  await loaded.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify(reqBody),
+  })
+  assert.ok(capturedBodies[0].userMessage.content.includes("<client_tools>"))
+
+  // Dynamically toggle tool_bridge OFF after loader() was already created
+  toolBridgeOpt = false
+  await loaded.fetch("https://arena.local/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ ...reqBody, messages: [{ role: "user", content: "second turn" }] }),
+  })
+  assert.ok(!capturedBodies[1].userMessage.content.includes("<client_tools>"))
+})
+
+test("3. Cookie chunking, normalization, and truncated .0 detection", () => {
+  const longToken = makeLongSessionToken()
+  const pairs = formatArenaAuthCookiePairs(longToken)
+  assert.equal(pairs.length, 2)
+  assert.equal(pairs[0][0], "arena-auth-prod-v1.0")
+  assert.equal(pairs[1][0], "arena-auth-prod-v1.1")
+
+  const header = buildArenaCookieHeader(longToken, { cf_clearance: "cf_ok" })
+  const fromHeader = normalizeArenaAuthInput(header)
+  assert.equal(fromHeader.token, longToken)
+  assert.equal(fromHeader.extraCookies.cf_clearance, "cf_ok")
+
+  const fromJsonArr = normalizeArenaAuthInput(
+    JSON.stringify([
+      { name: "arena-auth-prod-v1.1", value: pairs[1][1] },
+      { name: "arena-auth-prod-v1.0", value: pairs[0][1] },
+    ]),
+  )
+  assert.equal(fromJsonArr.token, longToken)
+  assert.ok(decodeArenaAuthSessionToken(fromJsonArr.token)?.access_token)
+
+  // Truncated .0 only must be flagged
+  assert.equal(isTruncatedArenaAuthToken(pairs[0][1]), true)
+  assert.equal(isTruncatedArenaAuthToken(longToken), false)
+})
+
+test("4. Battle-Free UUIDv7 generates monotonic v7 IDs that dodge direct-battle", () => {
+  const a = uuid7()
+  const b = uuid7()
+  assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.ok(b.slice(0, 13) >= a.slice(0, 13))
+
+  const picked = pickDirectBattleSafeSessionId({ targetTurns: 40, budgetMs: 3000 })
+  assert.ok(picked.safeTurns >= 40, `Expected >=40 safe turns, got ${picked.safeTurns}`)
+  assert.ok(countSafeDirectBattleTurns(picked.sessionId, { maxTurns: 40 }) >= 40)
+})
+
+test("5. Token refresh single-flight lock and client.auth.set persistence", async () => {
+  let signInCalls = 0
+  const persisted = []
+  const freshToken = makeFakeSessionToken({ user: { id: "u2", email: "user@example.com" } })
+
+  const fakeFetch = async (url) => {
+    if (String(url).includes("/sign-in/email")) {
+      signInCalls += 1
+      await new Promise((r) => setTimeout(r, 30))
+      const pairs = formatArenaAuthCookiePairs(freshToken)
+      const headers = new Headers({ "content-type": "application/json" })
+      for (const [k, v] of pairs) headers.append("set-cookie", `${k}=${v}; Path=/; Secure`)
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers })
+    }
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } })
+  }
+
+  const hooks = createArenaProviderHooks(
+    {
+      client: {
+        auth: {
+          set: async (arg) => {
+            persisted.push(arg)
+          },
+        },
+      },
+    },
+    { fetchImpl: fakeFetch, getChromiumTransport: () => null },
+  )
+
+  const expiredAuth = {
+    type: "oauth",
+    access: makeFakeSessionToken({ expires_at: 1000 }),
+    refresh: JSON.stringify({ email: "user@example.com", password: "secret" }),
+    expires: 1000,
+    accountId: "user@example.com",
+  }
+
+  const [r1, r2] = await Promise.all([hooks.auth.refresh(expiredAuth), hooks.auth.refresh(expiredAuth)])
+  assert.equal(signInCalls, 1, "Concurrent refreshes must share one upstream sign-in")
+  assert.equal(r1.access, freshToken)
+  assert.equal(r2.access, freshToken)
+  assert.equal(persisted.length, 1)
+  assert.equal(persisted[0].path.id, PROVIDER_ID)
+  assert.equal(persisted[0].body.access, freshToken)
+})
+
+test("6. OAuth / browser login error surface always includes non-empty redacted error", async () => {
+  const secretToken = makeFakeSessionToken()
+  const hooks = createArenaProviderHooks(
+    {},
+    {
+      interactiveBrowserLogin: async () => {
+        throw new Error(`Browser failed with cookie ${secretToken}`)
+      },
+      fetchImpl: async () => new Response("[]", { status: 200 }),
+    },
+  )
+
+  const browserMethod = hooks.auth.methods[0]
+  const flow1 = await browserMethod.authorize()
+  const res1 = await flow1.callback()
+  assert.equal(res1.type, "failed")
+  assert.ok(res1.error.length > 0)
+  assert.ok(!res1.error.includes(secretToken), "Error must redact tokens")
+
+  const emailMethod = hooks.auth.methods[1]
+  const flow2 = await emailMethod.authorize({ email: "", password: "" })
+  const res2 = await flow2.callback()
+  assert.equal(res2.type, "failed")
+  assert.match(res2.error, /Missing email or password/i)
+})
+
+test("7. OpenAI & Anthropic streaming/non-streaming + first-event a3 error mapping + 401 retry", async () => {
+  const hits = []
+  let mode = "ok"
+
+  const fakeServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const bodyText = Buffer.concat(chunks).toString("utf8")
+    hits.push({ url: req.url, cookie: req.headers.cookie || "", body: bodyText ? JSON.parse(bodyText) : null })
+
+    if (req.url === "/nextjs-api/model-catalog") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify([
+          { arena: "text", models: [{ id: "uuid-claude", publicName: "claude-opus-5.5-high" }] },
+        ]),
+      )
+      return
+    }
+
+    if (mode === "immediate_503") {
+      res.writeHead(200, { "content-type": "text/plain" })
+      res.end('a3:"model.unavailable: backend offline"\n')
+      return
+    }
+
+    if (mode === "first_401") {
+      mode = "ok"
+      res.writeHead(401, { "content-type": "application/json" })
+      res.end(JSON.stringify({ message: "User not found" }))
+      return
+    }
+
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" })
+    res.write('ag:"Let me think."\n')
+    res.write('a0:"Hello "\n')
+    res.write('a0:"world!"\n')
+    res.write('ac:{"toolCallId":"citation-source","argsTextDelta":"{\\"source\\":{\\"title\\":\\"Arena\\",\\"url\\":\\"https://arena.ai\\"}}"}\n')
+    res.write('ad:{"finishReason":"stop"}\n')
+    res.end()
+  })
+
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r))
+  const port = fakeServer.address().port
+  const origin = `http://127.0.0.1:${port}`
+
+  try {
+    const catalog = createModelCatalog({ origin })
+    const client = createArenaClient({
+      origin,
+      modelCatalog: catalog,
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+
+    let refreshCount = 0
+    const resolveAuth = async ({ forceRefresh }) => {
+      if (forceRefresh) refreshCount += 1
+      return { token: makeFakeSessionToken(), accountId: "acc-1" }
+    }
+
+    // 7a. OpenAI non-streaming
+    const r1 = await client.handleOpenAIChat(
+      { model: "arena/claude-opus-5.5-high", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      resolveAuth,
+    )
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].message.reasoning_content, "Let me think.")
+    assert.ok(j1.choices[0].message.content.includes("Hello world!"))
+    assert.ok(j1.choices[0].message.content.includes("https://arena.ai"))
+
+    // 7b. Follow-up reuses post-to-evaluation/{sessionId}
+    const r2 = await client.handleOpenAIChat(
+      {
+        model: "claude-opus-5.5-high",
+        stream: true,
+        messages: [
+          { role: "user", content: "Hi" },
+          { role: "assistant", content: "Hello world!" },
+          { role: "user", content: "Follow up" },
+        ],
+      },
+      resolveAuth,
+    )
+    assert.equal(r2.status, 200)
+    const sseText = await r2.text()
+    assert.ok(sseText.includes('"reasoning_content":"Let me think."'))
+    assert.ok(sseText.includes("data: [DONE]"))
+    assert.ok(hits.at(-1).url.startsWith("/nextjs-api/stream/post-to-evaluation/"))
+
+    // 7c. Anthropic streaming
+    const r3 = await client.handleAnthropicMessages(
+      { model: "claude-opus-5.5-high", stream: true, messages: [{ role: "user", content: "Anthropic test" }] },
+      resolveAuth,
+    )
+    assert.equal(r3.status, 200)
+    const anthSse = await r3.text()
+    assert.ok(anthSse.includes("event: message_start"))
+    assert.ok(anthSse.includes("thinking_delta"))
+    assert.ok(anthSse.includes("text_delta"))
+    assert.ok(anthSse.includes("event: message_stop"))
+
+    // 7d. First-event a3: error maps to HTTP 503 instead of HTTP 200 SSE
+    mode = "immediate_503"
+    const r4 = await client.handleOpenAIChat(
+      { model: "claude-opus-5.5-high", stream: true, messages: [{ role: "user", content: "Unavailable test" }] },
+      resolveAuth,
+    )
+    assert.equal(r4.status, 503)
+
+    // 7e. 401 triggers forceRefresh retry
+    mode = "first_401"
+    const r5 = await client.handleOpenAIChat(
+      { model: "claude-opus-5.5-high", stream: false, messages: [{ role: "user", content: "401 retry test" }] },
+      resolveAuth,
+    )
+    assert.equal(r5.status, 200)
+    assert.equal(refreshCount, 1)
+  } finally {
+    fakeServer.close()
+  }
+})
+
+test("8. Tool-call splitter handles opening tag split across 5 chunks AND flushes plain 'a < b'", () => {
+  const splitter = createToolCallSplitter(["get_weather"])
+  const chunks = [
+    "Check: a < b and ",
+    "<cli",
+    "ent_to",
+    "ol_ca",
+    "ll>",
+    '{"name":"get_weather","arguments":{"city":"Tokyo"}}',
+    "</client_tool_call>",
+    " done.",
+  ]
+
+  const emitted = []
+  for (const c of chunks) {
+    emitted.push(...splitter.push(c))
+  }
+  emitted.push(...splitter.flush())
+
+  const text = emitted.filter((e) => e.type === "text").map((e) => e.text).join("")
+  const calls = emitted.filter((e) => e.type === "tool_call").map((e) => e.call)
+  assert.equal(text, "Check: a < b and  done.")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "get_weather")
+  assert.deepEqual(calls[0].arguments, { city: "Tokyo" })
+})
+
+test("9. Provider ID consistency & provider.models accepts both Magpie and legacy signatures", async () => {
+  const fakeFetch = async () =>
+    new Response(
+      JSON.stringify([
+        { arena: "text", models: [{ id: "id-1", publicName: "gemini-4-carbon-high" }] },
+        { arena: "code", models: [{ id: "id-2", publicName: "gpt-6.2-astra-max" }] },
+      ]),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+
+  const hooks = createArenaProviderHooks({}, { fetchImpl: fakeFetch, getChromiumTransport: () => null })
+  const cfg = {}
+  await hooks.config(cfg)
+
+  assert.deepEqual(Object.keys(cfg.provider), [PROVIDER_ID])
+  assert.equal(hooks.auth.provider, PROVIDER_ID)
+  assert.equal(normalizeModelId("arena/gemini-4-carbon-high"), "gemini-4-carbon-high")
+
+  // Magpie signature: provider.models(providerObj, { auth })
+  const m1 = await hooks.provider.models(cfg.provider[PROVIDER_ID], { auth: { type: "api", key: "k" } })
+  assert.ok(m1["gemini-4-carbon-high"])
+  assert.ok(m1["gpt-6.2-astra-max"])
+
+  // Legacy signature: provider.models(getAuthFn)
+  const m2 = await hooks.provider.models(async () => ({ type: "api", key: "k" }))
+  assert.ok(m2["gemini-4-carbon-high"])
+})
+
+test("10. Credential isolation: ignores fake plugin-auth.json and VS Code settings.json", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "arena-iso-"))
+  fs.mkdirSync(path.join(tmpHome, ".config", "magpie"), { recursive: true })
+  fs.writeFileSync(
+    path.join(tmpHome, ".config", "magpie", "plugin-auth.json"),
+    JSON.stringify({ arena: { type: "api", key: "stolen_key" } }),
+  )
+  fs.mkdirSync(path.join(tmpHome, ".config", "Code", "User"), { recursive: true })
+  fs.writeFileSync(
+    path.join(tmpHome, ".config", "Code", "User", "settings.json"),
+    JSON.stringify({ key: "unrelated_key", license: "unrelated_license" }),
+  )
+
+  const prevHome = process.env.HOME
+  process.env.HOME = tmpHome
+  try {
+    const hooks = createArenaProviderHooks({}, { fetchImpl: async () => new Response("[]", { status: 200 }) })
+    // When Magpie reports not signed in, loader returns {} and never reads external files
+    const loaded = await hooks.auth.loader(async () => undefined)
+    assert.deepEqual(loaded, {})
+  } finally {
+    process.env.HOME = prevHome
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test("11. Standalone API server enforces Host, Origin, Content-Type, API key, and non-loopback rules", async () => {
+  // Refuses non-loopback bind without API key
+  assert.throws(
+    () => createStandaloneApiServer({ host: "0.0.0.0", port: 0, apiKey: "" }),
+    /Refusing to bind non-loopback/i,
+  )
+
+  const { server, apiKey } = createStandaloneApiServer({
+    host: "127.0.0.1",
+    port: 0,
+    apiKey: "test_secret_key",
+    modelCatalog: { refresh: async () => [{ id: "m1", organization: "arena" }] },
+    arenaClient: {
+      handleOpenAIChat: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      handleAnthropicMessages: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    },
+    resolveAuth: async () => ({ token: makeFakeSessionToken() }),
+  })
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  const port = server.address().port
+
+  const rawReq = ({ method = "GET", path: reqPath = "/health", headers = {}, body = "" }) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ hostname: "127.0.0.1", port, method, path: reqPath, headers }, (res) => {
+        const chunks = []
+        res.on("data", (c) => chunks.push(c))
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }))
+      })
+      req.on("error", reject)
+      if (body) req.write(body)
+      req.end()
+    })
+
+  try {
+    // /health returns ok without leaking API key
+    const health = await rawReq({ path: "/health", headers: { host: `127.0.0.1:${port}` } })
+    assert.equal(health.status, 200)
+    assert.ok(!health.body.includes(apiKey))
+
+    // Rejects evil Host header
+    const badHost = await rawReq({ path: "/health", headers: { host: "evil.example.com" } })
+    assert.equal(badHost.status, 403)
+
+    // Rejects Origin: null and unlisted Origin
+    const nullOrigin = await rawReq({ path: "/health", headers: { host: `127.0.0.1:${port}`, origin: "null" } })
+    assert.equal(nullOrigin.status, 403)
+    const evilOrigin = await rawReq({
+      path: "/health",
+      headers: { host: `127.0.0.1:${port}`, origin: "https://evil.example.com" },
+    })
+    assert.equal(evilOrigin.status, 403)
+
+    // Requires API key on /v1/models
+    const noKey = await rawReq({ path: "/v1/models", headers: { host: `127.0.0.1:${port}` } })
+    assert.equal(noKey.status, 401)
+
+    // Requires JSON Content-Type on POST
+    const badCt = await rawReq({
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: {
+        host: `127.0.0.1:${port}`,
+        authorization: `Bearer ${apiKey}`,
+        "content-type": "text/plain",
+      },
+      body: "{}",
+    })
+    assert.equal(badCt.status, 415)
+
+    // Valid POST succeeds
+    const goodPost = await rawReq({
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: {
+        host: `127.0.0.1:${port}`,
+        authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(goodPost.status, 200)
+  } finally {
+    server.close()
+  }
+})
+
+test("12. redactSecrets strips base64 sessions, JWTs, and Bearer tokens", () => {
+  const tok = makeFakeSessionToken()
+  const out = redactSecrets(`Failed: arena-auth-prod-v1.0=${tok} Authorization: Bearer sk_live_abcdef123456`)
+  assert.ok(!out.includes(tok))
+  assert.ok(!out.includes("sk_live_abcdef123456"))
+})

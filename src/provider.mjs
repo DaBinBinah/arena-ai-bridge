@@ -1,0 +1,433 @@
+import {
+  ARENA_ORIGIN,
+  createArenaAuthClient,
+  decodeArenaAuthSessionToken,
+  extractAccountId,
+  extractAuthExpiryMs,
+  isTruncatedArenaAuthToken,
+  normalizeArenaAuthInput,
+  redactSecrets,
+} from "./arena-auth.mjs"
+import { createArenaClient } from "./arena-client.mjs"
+import { createModelCatalog, toMagpieModelsMap } from "./arena-models.mjs"
+import {
+  chromiumAvailable,
+  getSharedChromiumTransport,
+  interactiveBrowserLogin,
+} from "./chromium-fetch.mjs"
+
+export const PROVIDER_ID = "arena"
+const REFRESH_LEAD_MS = 5 * 60 * 1000
+const EXPIRY_SKEW_MS = 30_000
+
+export function resolveTransportMode(raw) {
+  if (raw === true) return "chromium"
+  if (raw === false || raw === undefined || raw === null) return "auto"
+  const text = String(raw).trim().toLowerCase()
+  if (!text || text === "false" || text === "auto") return "auto"
+  if (text === "true" || text === "chromium" || text === "browser" || text === "chrome") return "chromium"
+  if (text === "node" || text === "native" || text === "direct") return "node"
+  return "auto"
+}
+
+function parseRefreshBundle(rawRefresh) {
+  const text = String(rawRefresh || "").trim()
+  if (!text) return {}
+  if (text.startsWith("{") && text.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed
+    } catch {
+      // ignore
+    }
+  }
+  return { refreshToken: text }
+}
+
+function extractCredentialFromAuth(auth) {
+  if (!auth || typeof auth !== "object") return null
+
+  if (auth.type === "oauth") {
+    const token = String(auth.access || "").trim()
+    const bundle = parseRefreshBundle(auth.refresh)
+    const expiresAt = Number(auth.expires) || extractAuthExpiryMs(token) || 0
+    return {
+      authType: "oauth",
+      token,
+      email: String(bundle.email || "").trim(),
+      password: String(bundle.password || "").trim(),
+      extraCookies: bundle.extraCookies && typeof bundle.extraCookies === "object" ? bundle.extraCookies : {},
+      expiresAt,
+      accountId: String(auth.accountId || extractAccountId(token) || bundle.email || "").trim(),
+      rawRefresh: auth.refresh || "",
+    }
+  }
+
+  if (auth.type === "api") {
+    const normalized = normalizeArenaAuthInput(auth.key)
+    const expiresAt = extractAuthExpiryMs(normalized.token) || 0
+    return {
+      authType: "api",
+      token: normalized.token,
+      email: normalized.email,
+      password: normalized.password,
+      extraCookies: normalized.extraCookies || {},
+      expiresAt,
+      accountId: extractAccountId(normalized.token) || normalized.email || "",
+      rawRefresh: "",
+    }
+  }
+
+  return null
+}
+
+export function createArenaProviderHooks(input = {}, options = {}) {
+  const origin = String(options.origin || process.env.ARENA_ORIGIN || ARENA_ORIGIN).replace(/\/+$/, "")
+  const fetchImpl = options.fetchImpl || globalThis.fetch
+  const browserLoginImpl = options.interactiveBrowserLogin || interactiveBrowserLogin
+  const getChromium =
+    options.getChromiumTransport ||
+    (() => (chromiumAvailable() ? getSharedChromiumTransport({ origin }) : null))
+
+  const authClient = options.authClient || createArenaAuthClient({ fetchImpl, origin })
+  const modelCatalog = options.modelCatalog || createModelCatalog({ fetchImpl, origin })
+
+  const readOption = (key, fallback) => {
+    const fromMagpie = input?.magpie?.option?.(PROVIDER_ID, key)
+    if (fromMagpie !== undefined) return fromMagpie
+    if (options && options[key] !== undefined) return options[key]
+    return fallback
+  }
+
+  const getTransportMode = () => {
+    const envOverride = process.env.ARENA_TRANSPORT
+    if (envOverride) return resolveTransportMode(envOverride)
+    return resolveTransportMode(readOption("chromium_transport", false))
+  }
+
+  const getToolBridgeEnabled = () => readOption("tool_bridge", true) !== false
+  const getBattleFreeEnabled = () => readOption("battle_free", true) !== false
+
+  const arenaClient = createArenaClient({
+    origin,
+    fetchImpl,
+    modelCatalog,
+    getChromiumTransport: getChromium,
+    getTransportMode,
+    getToolBridgeEnabled,
+    getBattleFreeEnabled,
+    providerId: PROVIDER_ID,
+  })
+
+  // Single-flight refresh lock keyed by credential identity so concurrent 401s share one refresh
+  const inflightRefresh = new Map()
+  // In-memory rotated token cache keyed by initial credential string (isolated per account)
+  const memRotated = new Map()
+
+  async function persistRefreshedAuth(cred, refreshed) {
+    const setter = input?.client?.auth?.set
+    if (typeof setter !== "function") return
+    try {
+      if (cred.authType === "oauth") {
+        const nextRefresh =
+          cred.email && cred.password
+            ? JSON.stringify({
+                email: cred.email,
+                password: cred.password,
+                extraCookies: refreshed.extraCookies || cred.extraCookies || {},
+              })
+            : cred.rawRefresh || refreshed.token
+        await setter({
+          path: { id: PROVIDER_ID },
+          body: {
+            type: "oauth",
+            access: refreshed.token,
+            refresh: nextRefresh,
+            expires: refreshed.expiresAt,
+            ...(refreshed.accountId ? { accountId: refreshed.accountId } : {}),
+          },
+        })
+      } else if (cred.authType === "api") {
+        await setter({
+          path: { id: PROVIDER_ID },
+          body: {
+            type: "api",
+            key: JSON.stringify({
+              token: refreshed.token,
+              ...(cred.email ? { email: cred.email } : {}),
+              ...(cred.password ? { password: cred.password } : {}),
+              extraCookies: refreshed.extraCookies || cred.extraCookies || {},
+            }),
+          },
+        })
+      }
+    } catch {
+      // Never break an already-refreshed in-memory request if host persistence fails
+    }
+  }
+
+  async function refreshCredential(cred, { signal } = {}) {
+    if (!cred) return null
+    const lockKey = `${cred.authType}:${cred.accountId || cred.email || cred.token.slice(0, 24)}`
+    if (inflightRefresh.has(lockKey)) {
+      return inflightRefresh.get(lockKey)
+    }
+
+    const task = (async () => {
+      const refreshed = await authClient.refreshSession({
+        token: cred.token,
+        email: cred.email,
+        password: cred.password,
+        extraCookies: cred.extraCookies,
+        signal,
+      })
+      if (!refreshed?.token) return null
+      memRotated.set(lockKey, refreshed)
+      await persistRefreshedAuth(cred, refreshed)
+      return refreshed
+    })().finally(() => {
+      inflightRefresh.delete(lockKey)
+    })
+
+    inflightRefresh.set(lockKey, task)
+    return task
+  }
+
+  async function resolveTokenFromAuth(auth, { forceRefresh = false, signal } = {}) {
+    const cred = extractCredentialFromAuth(auth)
+    if (!cred) return null
+
+    if (cred.token && isTruncatedArenaAuthToken(cred.token)) {
+      throw new Error(
+        "Truncated arena-auth-prod-v1 cookie detected (only .0 chunk). Paste both arena-auth-prod-v1.0 and .1 together, or sign in via Browser Login / Email.",
+      )
+    }
+
+    const lockKey = `${cred.authType}:${cred.accountId || cred.email || cred.token.slice(0, 24)}`
+    const cached = memRotated.get(lockKey)
+    const activeToken = cached?.token || cred.token
+    const activeExpires = cached?.expiresAt || cred.expiresAt
+    const activeExtra = cached?.extraCookies || cred.extraCookies
+    const activeAccount = cached?.accountId || cred.accountId
+
+    const needsRefresh =
+      forceRefresh ||
+      !activeToken ||
+      (activeExpires > 0 && Date.now() + EXPIRY_SKEW_MS >= activeExpires)
+
+    if (needsRefresh && (cred.email && cred.password || decodeArenaAuthSessionToken(activeToken)?.refresh_token)) {
+      const refreshed = await refreshCredential(
+        { ...cred, token: activeToken, extraCookies: activeExtra },
+        { signal },
+      )
+      if (refreshed?.token) {
+        return {
+          token: refreshed.token,
+          expiresAt: refreshed.expiresAt,
+          accountId: refreshed.accountId || activeAccount,
+          extraCookies: refreshed.extraCookies || activeExtra,
+        }
+      }
+    }
+
+    if (!activeToken) return null
+    return {
+      token: activeToken,
+      expiresAt: activeExpires,
+      accountId: activeAccount,
+      extraCookies: activeExtra,
+    }
+  }
+
+  async function fetchLiveModels(_providerOrGetAuth, _ctx) {
+    const list = await modelCatalog.refresh()
+    return toMagpieModelsMap(list)
+  }
+
+  return {
+    async config(cfg) {
+      cfg.provider = cfg.provider || {}
+      const list = await modelCatalog.refresh()
+      cfg.provider[PROVIDER_ID] = {
+        id: PROVIDER_ID,
+        name: "Arena Bridge",
+        models: toMagpieModelsMap(list),
+      }
+    },
+
+    provider: {
+      id: PROVIDER_ID,
+      async models(providerOrGetAuth, ctx) {
+        return fetchLiveModels(providerOrGetAuth, ctx)
+      },
+    },
+
+    auth: {
+      provider: PROVIDER_ID,
+      refreshLead: REFRESH_LEAD_MS,
+
+      options: [
+        {
+          key: "tool_bridge",
+          type: "boolean",
+          default: true,
+          label: "工具调用桥接 (Tool Bridge)",
+          description: "通过 <client_tool_call> 流式桥接 OpenAI/Anthropic 工具调用（供 Claude Code / OpenCode 使用）。",
+        },
+        {
+          key: "battle_free",
+          type: "boolean",
+          default: true,
+          label: "Battle-Free 会话防盲测",
+          description: "新对话自动搜索安全 UUIDv7，避开 arena.ai direct-battle 模式 10% 随机盲测。",
+        },
+        {
+          key: "chromium_transport",
+          type: "boolean",
+          default: false,
+          label: "强制 Chromium 传输层",
+          description: "开启后强制走内置后台 Chromium 传输；关闭时自动优先 Chromium、无浏览器时回落直连。",
+        },
+      ],
+
+      async refresh(auth) {
+        const cred = extractCredentialFromAuth(auth)
+        if (!cred) return undefined
+        const refreshed = await refreshCredential(cred)
+        if (!refreshed?.token) return undefined
+        return {
+          access: refreshed.token,
+          refresh:
+            cred.email && cred.password
+              ? JSON.stringify({
+                  email: cred.email,
+                  password: cred.password,
+                  extraCookies: refreshed.extraCookies || cred.extraCookies || {},
+                })
+              : cred.rawRefresh || refreshed.token,
+          expires: refreshed.expiresAt,
+        }
+      },
+
+      methods: [
+        {
+          type: "oauth",
+          label: "浏览器一键登录 Arena (推荐 · 支持 Google / GitHub / 邮箱)",
+          async authorize() {
+            return {
+              url: `${origin}/?mode=direct`,
+              instructions:
+                "即将打开独立浏览器窗口进入 arena.ai，请完成登录（支持 Google / GitHub / 邮箱），登录成功后会自动保存会话并关闭窗口。",
+              method: "auto",
+              async callback(_input, { signal } = {}) {
+                try {
+                  const combinedSignal = signal
+                    ? AbortSignal.any([signal, AbortSignal.timeout(5 * 60 * 1000)])
+                    : AbortSignal.timeout(5 * 60 * 1000)
+                  const res = await browserLoginImpl({ origin, signal: combinedSignal })
+                  if (!res?.token) {
+                    return { type: "failed", error: "Arena browser sign-in returned no session token." }
+                  }
+                  return {
+                    type: "success",
+                    access: res.token,
+                    refresh: JSON.stringify({ extraCookies: res.extraCookies || {} }),
+                    expires: res.expiresAt || Date.now() + 55 * 60 * 1000,
+                    ...(res.accountId ? { accountId: res.accountId } : {}),
+                  }
+                } catch (err) {
+                  return {
+                    type: "failed",
+                    error: redactSecrets(err?.message || String(err || "Arena browser sign-in failed")),
+                  }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "Arena 邮箱 + 密码登录 (支持自动续期)",
+          prompts: [
+            {
+              type: "text",
+              key: "email",
+              message: "Arena 账号邮箱 / Arena account email",
+              placeholder: "you@example.com",
+              validate: (value) => {
+                const v = typeof value === "string" ? value.trim() : ""
+                if (!v || !v.includes("@")) return "请输入有效的邮箱地址 / Enter a valid email"
+                return undefined
+              },
+            },
+            {
+              type: "password",
+              key: "password",
+              message: "Arena 账号密码 / Arena account password",
+              placeholder: "••••••••",
+              validate: (value) => {
+                const v = typeof value === "string" ? value.trim() : ""
+                if (!v) return "请输入密码 / Enter your password"
+                return undefined
+              },
+            },
+          ],
+          async authorize(inputs = {}) {
+            const email = String(inputs.email || "").trim()
+            const password = String(inputs.password || "").trim()
+            return {
+              url: `${origin}/`,
+              instructions: "正在通过 arena.ai 邮箱接口验证并获取会话 Cookie...",
+              method: "auto",
+              async callback(_input, { signal } = {}) {
+                if (!email || !password) {
+                  return { type: "failed", error: "Missing email or password for Arena sign-in." }
+                }
+                try {
+                  const res = await authClient.signInWithEmail({ email, password, signal })
+                  return {
+                    type: "success",
+                    access: res.token,
+                    refresh: JSON.stringify({
+                      email,
+                      password,
+                      extraCookies: res.extraCookies || {},
+                    }),
+                    expires: res.expiresAt,
+                    accountId: res.accountId || email,
+                  }
+                } catch (err) {
+                  return {
+                    type: "failed",
+                    error: redactSecrets(err?.message || String(err || "Arena email sign-in failed")),
+                  }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "api",
+          label: "手动粘贴 Arena Cookie / Token (支持 .0+.1 分片自动合并)",
+          placeholder: "Paste Cookie header, Cookie-Editor JSON, or combined base64-... token",
+        },
+      ],
+
+      async loader(getAuth) {
+        const auth = await getAuth().catch(() => undefined)
+        if (!auth) return {}
+
+        const resolveAuth = async ({ forceRefresh = false, signal } = {}) => {
+          const latestAuth = (await getAuth().catch(() => undefined)) || auth
+          return resolveTokenFromAuth(latestAuth, { forceRefresh, signal })
+        }
+
+        return {
+          baseURL: "https://arena.local/v1",
+          apiKey: "arena-bridge",
+          fetch: arenaClient.createProviderFetch(resolveAuth),
+        }
+      },
+    },
+  }
+}

@@ -1,0 +1,216 @@
+/**
+ * Parses Arena.ai's line-delimited evaluation stream format:
+ *   ag: — reasoning / thinking delta
+ *   a0: — answer text delta
+ *   a2: / ak: — generated image or video
+ *   ac: — citation source delta
+ *   a3: — upstream error payload
+ *   ad: — finish metadata ({ finishReason })
+ */
+
+export function normalizeStreamLine(raw) {
+  let line = String(raw || "").trim()
+  if (line.startsWith("data:")) {
+    line = line.slice(5).trimStart()
+  }
+  return line
+}
+
+export function extractMediaMarkdown(line) {
+  if (line.startsWith("a2:")) {
+    try {
+      const items = JSON.parse(line.slice(3))
+      if (!Array.isArray(items) || !items[0] || typeof items[0] !== "object") return ""
+      const obj = items[0]
+      const mime = String(obj.mimeType || "")
+      if (obj.type === "video" || mime.startsWith("video/")) {
+        const url = obj.url || obj.image || ""
+        return url ? `![Generated Video](${url})` : ""
+      }
+      if (obj.type === "image") {
+        let url = obj.image || ""
+        if (!url && typeof obj.data === "string" && obj.data) {
+          url = `data:${mime || "image/png"};base64,${obj.data}`
+        }
+        return url ? `![Generated Image](${url})` : ""
+      }
+    } catch {
+      return ""
+    }
+  }
+
+  if (line.startsWith("ak:")) {
+    try {
+      const obj = JSON.parse(line.slice(3))
+      if (!obj || typeof obj !== "object") return ""
+      const mime = String(obj.mimeType || "")
+      if (mime.startsWith("image") && typeof obj.data === "string" && obj.data) {
+        return `![Generated Image](data:${mime || "image/png"};base64,${obj.data})`
+      }
+    } catch {
+      return ""
+    }
+  }
+
+  return ""
+}
+
+export function parseCitationSources(data) {
+  try {
+    const delta = JSON.parse(data)
+    if (!delta || typeof delta !== "object" || delta.toolCallId !== "citation-source") return []
+    if (typeof delta.argsTextDelta !== "string") return []
+    const args = JSON.parse(delta.argsTextDelta)
+    const src = args && typeof args === "object" ? args.source : null
+    if (Array.isArray(src)) return src.filter((s) => s && typeof s === "object")
+    if (src && typeof src === "object") return [src]
+    return []
+  } catch {
+    return []
+  }
+}
+
+export function classifyUpstreamError(errorValue) {
+  const msg =
+    typeof errorValue === "string"
+      ? errorValue
+      : errorValue && typeof errorValue === "object"
+        ? String(errorValue.message || errorValue.error || JSON.stringify(errorValue))
+        : String(errorValue || "Upstream Arena error")
+  const lower = msg.toLowerCase()
+
+  if (
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("quota") ||
+    lower.includes("429")
+  ) {
+    return { status: 429, type: "rate_limit_error", message: msg }
+  }
+  if (
+    lower.includes("unauthorized") ||
+    lower.includes("user not found") ||
+    lower.includes("not authenticated") ||
+    lower.includes("sign in") ||
+    lower.includes("401")
+  ) {
+    return { status: 401, type: "authentication_error", message: msg }
+  }
+  if (lower.includes("recaptcha") || lower.includes("forbidden") || lower.includes("403")) {
+    return { status: 403, type: "authentication_error", message: msg }
+  }
+  if (
+    lower.includes("unavailable") ||
+    lower.includes("overloaded") ||
+    lower.includes("not available") ||
+    lower.includes("offline")
+  ) {
+    return { status: 503, type: "service_unavailable", message: msg }
+  }
+  return { status: 502, type: "api_error", message: msg }
+}
+
+export function parseArenaStreamLine(rawLine) {
+  const line = normalizeStreamLine(rawLine)
+  if (!line || line === "[DONE]") return []
+
+  if (line.startsWith("ag:")) {
+    try {
+      const chunk = JSON.parse(line.slice(3))
+      if (typeof chunk === "string" && chunk) return [{ kind: "reasoning", value: chunk }]
+    } catch {
+      return []
+    }
+    return []
+  }
+
+  if (line.startsWith("a0:")) {
+    try {
+      const chunk = JSON.parse(line.slice(3))
+      if (typeof chunk === "string" && chunk) return [{ kind: "content", value: chunk }]
+    } catch {
+      return []
+    }
+    return []
+  }
+
+  if (line.startsWith("a2:") || line.startsWith("ak:")) {
+    const md = extractMediaMarkdown(line)
+    return md ? [{ kind: "content", value: md }] : []
+  }
+
+  if (line.startsWith("ac:")) {
+    const sources = parseCitationSources(line.slice(3))
+    return sources.length ? [{ kind: "citation", value: sources }] : []
+  }
+
+  if (line.startsWith("a3:")) {
+    let err
+    try {
+      err = JSON.parse(line.slice(3))
+    } catch {
+      err = line.slice(3)
+    }
+    return [{ kind: "error", value: err }]
+  }
+
+  if (line.startsWith("ad:")) {
+    try {
+      const meta = JSON.parse(line.slice(3))
+      return [{ kind: "finish", value: meta?.finishReason || "stop" }]
+    } catch {
+      return [{ kind: "finish", value: "stop" }]
+    }
+  }
+
+  // Fallback for plain OpenAI-style JSON chunks
+  if (line.startsWith("{")) {
+    try {
+      const obj = JSON.parse(line)
+      const choice = Array.isArray(obj?.choices) ? obj.choices[0] : null
+      const delta = choice && typeof choice.delta === "object" ? choice.delta : null
+      const events = []
+      if (delta?.reasoning_content) {
+        events.push({ kind: "reasoning", value: String(delta.reasoning_content) })
+      }
+      if (delta?.content) {
+        events.push({ kind: "content", value: String(delta.content) })
+      }
+      if (choice?.finish_reason) {
+        events.push({ kind: "finish", value: String(choice.finish_reason) })
+      }
+      return events
+    } catch {
+      return []
+    }
+  }
+
+  return []
+}
+
+export async function* iterateStreamLines(readableStream) {
+  if (!readableStream || typeof readableStream.getReader !== "function") return
+  const reader = readableStream.getReader()
+  const decoder = new TextDecoder("utf-8")
+  let buffer = ""
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let nl
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        yield buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer) yield buffer
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // ignore
+    }
+  }
+}

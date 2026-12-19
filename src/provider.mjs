@@ -107,6 +107,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
 
   const getToolBridgeEnabled = () => readOption("tool_bridge", true) !== false
   const getBattleFreeEnabled = () => readOption("battle_free", true) !== false
+  const getHidePremium = () => readOption("hide_premium", false) === true
 
   const arenaClient = createArenaClient({
     origin,
@@ -241,7 +242,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
 
   async function fetchLiveModels(_providerOrGetAuth, _ctx) {
     const list = await modelCatalog.refresh()
-    return toMagpieModelsMap(list)
+    return toMagpieModelsMap(list, { hidePremium: getHidePremium() })
   }
 
   return {
@@ -251,7 +252,7 @@ export function createArenaProviderHooks(input = {}, options = {}) {
       cfg.provider[PROVIDER_ID] = {
         id: PROVIDER_ID,
         name: "Arena Bridge",
-        models: toMagpieModelsMap(list),
+        models: toMagpieModelsMap(list, { hidePremium: getHidePremium() }),
       }
     },
 
@@ -280,6 +281,14 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           default: true,
           label: "Battle-Free 会话防盲测",
           description: "新对话自动搜索安全 UUIDv7，避开 arena.ai direct-battle 模式 10% 随机盲测。",
+        },
+        {
+          key: "hide_premium",
+          type: "boolean",
+          default: false,
+          label: "隐藏付费模型 (Premium)",
+          description:
+            "arena.ai 的 Premium 模型（名称带「Premium·付费」）只对有权限的账号开放，否则会被拒绝。开启后只列出免费模型。",
         },
         {
           key: "chromium_transport",

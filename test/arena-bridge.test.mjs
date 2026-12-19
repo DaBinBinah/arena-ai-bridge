@@ -25,8 +25,9 @@ import {
   isTransientContextError,
   readDevToolsActivePort,
 } from "../src/chromium-fetch.mjs"
-import { createModelCatalog, normalizeModelId } from "../src/arena-models.mjs"
+import { createModelCatalog, normalizeModelId, parseModelCatalogSections, toMagpieModelsMap } from "../src/arena-models.mjs"
 import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
+import { explainArenaError } from "../src/stream-parse.mjs"
 import { createToolCallSplitter } from "../src/tool-bridge.mjs"
 import { countSafeDirectBattleTurns, pickDirectBattleSafeSessionId, uuid7 } from "../src/uuid7.mjs"
 import { createStandaloneApiServer } from "../bin/arena-bridge-api.mjs"
@@ -666,4 +667,78 @@ test("18. Headless Chromium is presented to arena.ai as regular Chrome", () => {
   // Nothing to hide -> no override
   assert.equal(buildUserAgentOverride({ ua: ua.replace("HeadlessChrome", "Chrome") }), null)
   assert.equal(buildUserAgentOverride({}), null)
+})
+
+const TIER_CATALOG = [
+  {
+    arena: "text",
+    models: [
+      { id: "u-opus", publicName: "claude-opus-5.5-high", premium: true, userSelectable: true },
+      { id: "u-gpt", publicName: "gpt-6.3-astra-medium", premium: false, userSelectable: true },
+      { id: "u-new", publicName: "mystery-model" },
+    ],
+  },
+  { arena: "code", models: [{ id: "u-gpt-code", publicName: "gpt-6.3-astra-medium", premium: false }] },
+]
+
+test("19. Premium and free models are told apart in Magpie's model list", () => {
+  const list = parseModelCatalogSections(TIER_CATALOG)
+  const map = toMagpieModelsMap(list)
+  assert.equal(map["claude-opus-5.5-high"].name, "claude-opus-5.5-high (Premium·付费)")
+  assert.equal(map["claude-opus-5.5-high"].free, false)
+  assert.equal(map["gpt-6.3-astra-medium"].name, "gpt-6.3-astra-medium")
+  assert.equal(map["gpt-6.3-astra-medium"].free, true)
+  // Unknown tier: no label, not claimed free
+  assert.equal(map["mystery-model"].name, "mystery-model")
+  assert.equal(map["mystery-model"].free, false)
+  // ids are unchanged so existing selections keep working
+  assert.deepEqual(Object.keys(map).sort(), ["claude-opus-5.5-high", "gpt-6.3-astra-medium", "mystery-model"])
+  const freeOnly = toMagpieModelsMap(list, { hidePremium: true })
+  assert.deepEqual(Object.keys(freeOnly).sort(), ["gpt-6.3-astra-medium", "mystery-model"])
+})
+
+test("20. arena.ai refusals are explained instead of looking like API errors", async () => {
+  const premium = explainArenaError(
+    { status: 400, type: "api_error", message: '{"error":"Selected model is not available for user selection"}' },
+    { id: "claude-opus-5.5-high", premium: true },
+  )
+  assert.equal(premium.type, "permission_error")
+  assert.match(premium.message, /付费（Premium）模型 claude-opus-5\.5-high/)
+  assert.match(premium.message, /不是插件或接口故障/)
+  assert.match(premium.message, /\[arena\.ai: Selected model is not available for user selection\]/)
+  const rl = explainArenaError({ status: 429, type: "rate_limit_error", message: '{"error":"prompt failed"}' }, {})
+  assert.equal(rl.status, 429)
+  assert.match(rl.message, /arena\.ai 限流/)
+  const other = { status: 500, type: "api_error", message: "boom" }
+  assert.equal(explainArenaError(other, {}), other)
+
+  // End to end through the client against a fake arena.ai
+  const srv = http.createServer((req, res) => {
+    if (req.url.startsWith("/nextjs-api/model-catalog")) {
+      res.writeHead(200, { "content-type": "application/json" })
+      return res.end(JSON.stringify(TIER_CATALOG))
+    }
+    res.writeHead(400, { "content-type": "application/json" })
+    res.end('{"error":"Selected model is not available for user selection"}')
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  try {
+    const client = createArenaClient({
+      origin,
+      modelCatalog: createModelCatalog({ origin }),
+      getChromiumTransport: () => null,
+      getTransportMode: () => "node",
+    })
+    const r = await client.handleOpenAIChat(
+      { model: "claude-opus-5.5-high", messages: [{ role: "user", content: "Hi" }] },
+      async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+    )
+    assert.equal(r.status, 400)
+    const j = await r.json()
+    assert.equal(j.error.type, "permission_error")
+    assert.match(j.error.message, /Premium/)
+  } finally {
+    srv.close()
+  }
 })

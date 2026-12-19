@@ -24,6 +24,7 @@ export const FALLBACK_MODELS = Object.freeze([
     id: "claude-opus-5.5-high",
     upstreamId: "claude-opus-5.5-high",
     name: "claude-opus-5.5-high",
+    premium: true,
     modality: "chat",
     attachment: true,
     reasoning: true,
@@ -36,6 +37,7 @@ export const FALLBACK_MODELS = Object.freeze([
     id: "claude-sonnet-5-5-high",
     upstreamId: "claude-sonnet-5-5-high",
     name: "claude-sonnet-5-5-high",
+    premium: false,
     modality: "chat",
     attachment: true,
     reasoning: true,
@@ -48,6 +50,7 @@ export const FALLBACK_MODELS = Object.freeze([
     id: "gemini-4-carbon-high",
     upstreamId: "gemini-4-carbon-high",
     name: "gemini-4-carbon-high",
+    premium: true,
     modality: "chat",
     attachment: true,
     reasoning: true,
@@ -117,6 +120,9 @@ export function parseModelCatalogSections(sections) {
           upstreamId,
           name: publicName,
           organization: String(m.organization || ""),
+          // arena.ai's own tier flag: premium models are refused for accounts without access
+          // ("Selected model is not available for user selection"). Unknown -> null.
+          premium: typeof m.premium === "boolean" ? m.premium : null,
           modality,
           attachment: supportsImageIn,
           reasoning: supportsReasoning,
@@ -137,6 +143,8 @@ export function parseModelCatalogSections(sections) {
           existing.modality = "chat"
           existing.upstreamId = upstreamId
         }
+        if (m.premium === true) existing.premium = true
+        else if (m.premium === false && existing.premium === null) existing.premium = false
         if (supportsImageIn) {
           existing.attachment = true
           if (!existing.modalities.input.includes("image")) existing.modalities.input.push("image")
@@ -148,13 +156,24 @@ export function parseModelCatalogSections(sections) {
   return [...byPublicName.values()]
 }
 
-export function toMagpieModelsMap(modelList) {
+export const PREMIUM_LABEL = "Premium·付费"
+
+/** Display name shown in Magpie: premium models carry a visible tier label. */
+export function modelDisplayName(m) {
+  const base = m?.name || m?.id || ""
+  return m?.premium === true ? `${base} (${PREMIUM_LABEL})` : base
+}
+
+export function toMagpieModelsMap(modelList, { hidePremium = false } = {}) {
   const out = {}
   for (const m of modelList || []) {
     if (!m?.id) continue
+    if (hidePremium && m.premium === true) continue
     out[m.id] = {
       id: m.id,
-      name: m.name || m.id,
+      name: modelDisplayName(m),
+      // Magpie reads `free` from plugin models (free badge, `free:arena/*` routing)
+      free: m.premium === false,
       attachment: Boolean(m.attachment),
       reasoning: Boolean(m.reasoning),
       temperature: m.temperature !== false,

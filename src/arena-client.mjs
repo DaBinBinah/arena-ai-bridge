@@ -8,7 +8,7 @@ import {
   isCloudflareChallenge,
   redactSecrets,
 } from "./arena-auth.mjs"
-import { classifyUpstreamError, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
+import { classifyUpstreamError, explainArenaError, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
 import { buildToolPromptSection, createToolCallSplitter, normalizeTools } from "./tool-bridge.mjs"
 import { DEFAULT_BID_DODGE_TURNS, pickDirectBattleSafeSessionId, uuid7 } from "./uuid7.mjs"
 
@@ -374,7 +374,7 @@ export function createArenaClient({
               : resp.status === 503
                 ? { status: 503, type: "service_unavailable", message: text || "Arena model unavailable (503)" }
                 : { status: resp.status || 502, type: "api_error", message: text || `Arena error (${resp.status})` }
-        return { errorResponse: errorJsonResponse({ ...classified, protocol }) }
+        return { errorResponse: errorJsonResponse({ ...explainArenaError(classified, model), protocol }) }
       }
 
       // Peek first meaningful event(s) so immediate `a3:` errors become real HTTP errors
@@ -409,7 +409,7 @@ export function createArenaClient({
             continue
           }
         }
-        return { errorResponse: errorJsonResponse({ ...classified, protocol }) }
+        return { errorResponse: errorJsonResponse({ ...explainArenaError(classified, model), protocol }) }
       }
 
       rememberSession(sessionKey, {

@@ -70,6 +70,47 @@ export function parseCitationSources(data) {
   }
 }
 
+function upstreamText(message) {
+  const raw = String(message || "")
+  try {
+    const j = JSON.parse(raw)
+    const inner = j?.message || j?.error
+    if (typeof inner === "string" && inner) return inner
+  } catch {
+    // not JSON
+  }
+  return raw
+}
+
+/**
+ * Rewrites arena.ai refusals that users mistake for plugin/API failures into a plain
+ * bilingual explanation. `model` is the resolved catalog entry (may carry `premium`).
+ */
+export function explainArenaError(classified, model) {
+  if (!classified) return classified
+  const detail = upstreamText(classified.message)
+  const lower = detail.toLowerCase()
+  const id = model?.id || "this model"
+  if (lower.includes("not available for user selection")) {
+    const message =
+      model?.premium === true
+        ? `arena.ai 拒绝了付费（Premium）模型 ${id}：当前账号没有使用该模型的权限。这不是插件或接口故障，请改用名称不带「Premium·付费」的免费模型。` +
+          ` / arena.ai refused Premium model ${id}: this account has no access to it. This is not a plugin or API failure; pick a free model instead.`
+        : `arena.ai 当前不允许这个账号选用模型 ${id}（可能是付费模型或暂时下线）。这不是插件或接口故障，请换一个模型。` +
+          ` / arena.ai does not let this account select ${id} right now (premium or temporarily withdrawn). This is not a plugin or API failure; pick another model.`
+    return { status: 400, type: "permission_error", message: `${message} [arena.ai: ${detail}]` }
+  }
+  if (classified.status === 429) {
+    return {
+      ...classified,
+      message:
+        "arena.ai 限流：请求太频繁或当前额度已用完，请稍等几分钟再试。这不是插件或接口故障。" +
+        ` / arena.ai rate limit: too many requests or quota used up; wait a few minutes and retry. [arena.ai: ${detail}]`,
+    }
+  }
+  return classified
+}
+
 export function classifyUpstreamError(errorValue) {
   const msg =
     typeof errorValue === "string"

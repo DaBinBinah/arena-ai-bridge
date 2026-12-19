@@ -175,7 +175,8 @@ export function createArenaClient({
     const chromium = mode !== "node" ? getChromiumTransport?.() : null
 
     if (chromium) {
-      await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
+      // reCAPTCHA doesn't depend on the account, so mint it before taking the per-account
+      // cookie lock and keep the lock as short as possible.
       let recaptchaToken = authState.recaptchaToken || ""
       if (!recaptchaToken || forceFreshRecaptcha) {
         recaptchaToken = await chromium.mintRecaptchaV3Token({
@@ -184,7 +185,7 @@ export function createArenaClient({
         })
       }
       const bodyPayload = { ...payload, recaptchaV3Token: recaptchaToken }
-      return chromium.fetch(url, {
+      const init = {
         method: "POST",
         headers: {
           "content-type": "text/plain;charset=UTF-8",
@@ -192,7 +193,15 @@ export function createArenaClient({
         },
         body: JSON.stringify(bodyPayload),
         signal,
-      })
+      }
+      if (typeof chromium.fetchWithAuth === "function") {
+        return chromium.fetchWithAuth(url, init, {
+          token: authState.token,
+          extraCookies: authState.extraCookies || {},
+        })
+      }
+      await chromium.syncAuthCookies(authState.token, authState.extraCookies || {}, { signal })
+      return chromium.fetch(url, init)
     }
 
     // Direct Node / Bun HTTP transport

@@ -501,6 +501,7 @@ export class ArenaChromiumTransport {
     // reqIds whose fetch script is actually running inside the current document
     this.startedStreams = new Set()
     this.lastSyncedToken = ""
+    this._authLock = null
 
     this.recaptchaToken = ""
     this.recaptchaTokenAt = 0
@@ -929,6 +930,32 @@ export class ArenaChromiumTransport {
     this.lastSyncedToken = cleanToken
   }
 
+  /**
+   * Every account shares this one browser and its one cookie jar. Holding the lock from
+   * setting an account's cookies until its response headers arrive (the request has left
+   * with those cookies by then) keeps a second account from swapping the cookies under a
+   * request in flight. Response bodies still stream concurrently.
+   */
+  _acquireAuthLock() {
+    const prev = this._authLock || Promise.resolve()
+    let release
+    const held = new Promise((resolve) => {
+      release = resolve
+    })
+    this._authLock = prev.then(() => held)
+    return prev.then(() => release)
+  }
+
+  async fetchWithAuth(url, init = {}, { token, extraCookies = {} } = {}) {
+    const release = await this._acquireAuthLock()
+    try {
+      await this.syncAuthCookies(token, extraCookies, { signal: init.signal })
+      return await this.fetch(url, init)
+    } finally {
+      release()
+    }
+  }
+
   async mintRecaptchaV3Token({
     sitekey = RECAPTCHA_SITEKEY,
     action = RECAPTCHA_ACTION,
@@ -1191,6 +1218,21 @@ export function closeSharedChromiumTransport() {
   }
 }
 
+/** Deletes every arena.ai cookie in the browser `cdp` is attached to. Returns how many. */
+export async function clearArenaCookies(cdp, origin = ARENA_ORIGIN) {
+  const res = await cdp.send("Network.getCookies", { urls: [origin] }).catch(() => ({ cookies: [] }))
+  let removed = 0
+  for (const c of res?.cookies || []) {
+    await cdp
+      .send("Network.deleteCookies", { name: c.name, domain: c.domain, path: c.path || "/" })
+      .then(() => {
+        removed += 1
+      })
+      .catch(() => {})
+  }
+  return removed
+}
+
 /**
  * Launches a visible Chromium window with a dedicated login profile so the user can
  * sign in to arena.ai via Google / GitHub / Email, then captures the complete chunked
@@ -1226,7 +1268,9 @@ export async function interactiveBrowserLogin({
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-blink-features=AutomationControlled",
-    `${String(origin).replace(/\/+$/, "")}/?mode=direct`,
+    // Opened blank: arena.ai is loaded only after its cookies are cleared, so the
+    // window never picks up (or refreshes) a previously signed-in account.
+    "about:blank",
   ]
 
   const proc = spawn(bin, args, { stdio: "ignore", detached: false })
@@ -1240,6 +1284,10 @@ export async function interactiveBrowserLogin({
     cdp = new CdpSession(pageTarget.webSocketDebuggerUrl)
     await cdp.connect()
     await cdp.send("Network.enable")
+    // This login profile keeps cookies between logins. Without clearing them, "add another
+    // account" would capture the account that signed in last time instead of a new one.
+    await clearArenaCookies(cdp, origin)
+    await cdp.send("Page.navigate", { url: `${String(origin).replace(/\/+$/, "")}/?mode=direct` })
 
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {

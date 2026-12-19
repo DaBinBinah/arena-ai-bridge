@@ -19,6 +19,7 @@ import { createArenaClient } from "../src/arena-client.mjs"
 import {
   ArenaChromiumTransport,
   buildUserAgentOverride,
+  clearArenaCookies,
   defaultChromiumProfileDir,
   defaultHeadlessProfileDir,
   findHeadlessChromiumPids,
@@ -741,4 +742,66 @@ test("20. arena.ai refusals are explained instead of looking like API errors", a
   } finally {
     srv.close()
   }
+})
+
+test("21. Concurrent requests from different accounts never go out with each other's cookies", async () => {
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  let jar = ""
+  const sentWith = {}
+  // Cookie writes and request starts both yield, the way CDP round trips do.
+  t.syncAuthCookies = async (token) => {
+    await sleep(5)
+    jar = token
+  }
+  t.fetch = async (url) => {
+    await sleep(10)
+    sentWith[url] = jar
+    return new Response("ok")
+  }
+  await Promise.all(
+    ["A", "B", "C", "A2", "B2"].map((acct) => t.fetchWithAuth(acct, {}, { token: `token-${acct}` })),
+  )
+  assert.deepEqual(sentWith, {
+    A: "token-A",
+    B: "token-B",
+    C: "token-C",
+    A2: "token-A2",
+    B2: "token-B2",
+  })
+
+  // A failed request must release the lock for the next account.
+  t.fetch = async () => {
+    throw new Error("boom")
+  }
+  await assert.rejects(t.fetchWithAuth("X", {}, { token: "token-X" }), /boom/)
+  t.fetch = async () => new Response("ok")
+  const res = await Promise.race([t.fetchWithAuth("Y", {}, { token: "token-Y" }), sleep(500).then(() => "stuck")])
+  assert.notEqual(res, "stuck")
+})
+
+test("22. Browser login starts signed out so another account can be added", async () => {
+  const cookies = [
+    { name: "arena-auth-prod-v1.0", domain: ".arena.ai", path: "/" },
+    { name: "arena-auth-prod-v1.1", domain: ".arena.ai", path: "/" },
+    { name: "cf_clearance", domain: ".arena.ai", path: "/" },
+  ]
+  const deleted = []
+  const cdp = {
+    async send(method, params) {
+      if (method === "Network.getCookies") return { cookies }
+      if (method === "Network.deleteCookies") deleted.push(params.name)
+      return {}
+    },
+  }
+  assert.equal(await clearArenaCookies(cdp, "https://arena.ai"), 3)
+  assert.deepEqual(deleted.sort(), ["arena-auth-prod-v1.0", "arena-auth-prod-v1.1", "cf_clearance"])
+
+  const src = fs.readFileSync(new URL("../src/chromium-fetch.mjs", import.meta.url), "utf8")
+  const login = src.slice(src.indexOf("export async function interactiveBrowserLogin"))
+  assert.ok(login.indexOf("clearArenaCookies(cdp") > 0, "login clears cookies")
+  assert.ok(
+    login.indexOf("clearArenaCookies(cdp") < login.indexOf("Page.navigate"),
+    "cookies are cleared before arena.ai is opened",
+  )
 })

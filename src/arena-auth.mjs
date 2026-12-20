@@ -314,7 +314,8 @@ export function normalizeArenaAuthInput(raw) {
 }
 
 export function isCloudflareChallenge(status, contentType, bodyPreview = "") {
-  if (Number(status) !== 403 && Number(status) !== 503) return false
+  // Cloudflare answers with 429 too when its rate rules put a managed challenge in front
+  if (![403, 429, 503].includes(Number(status))) return false
   const ct = String(contentType || "").toLowerCase()
   const preview = String(bodyPreview || "").toLowerCase()
   if (ct.includes("text/html") && (preview.includes("just a moment") || preview.includes("cf-error") || preview.includes("attention required") || preview.includes("cloudflare"))) {

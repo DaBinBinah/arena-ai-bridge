@@ -911,6 +911,23 @@ export class ArenaChromiumTransport {
     throw lastErr || new Error("Timed out waiting for an arena.ai execution context")
   }
 
+  /**
+   * An in-page fetch can't pass a Cloudflare challenge; only a page load can. Reloads the
+   * arena.ai tab so Cloudflare re-runs its check (and issues a new clearance), then waits
+   * for a ready page. Skipped while other responses are streaming, since the reload would
+   * cut them off (they are proof the page is not blocked anyway). Resolves true if reloaded.
+   */
+  async recheckPage({ signal, timeoutMs = 20_000 } = {}) {
+    const cdp = await this.ensureStarted({ signal })
+    if (this.startedStreams.size > 0) return false
+    this.recaptchaToken = ""
+    this.recaptchaTokenAt = 0
+    await cdp.send("Page.navigate", { url: this.startUrl })
+    await sleep(500)
+    await this._waitForPageReady({ signal, timeoutMs })
+    return true
+  }
+
   /** The arena-auth session the browser's cookie jar holds right now ("" if none). */
   async readJarAuthToken({ signal } = {}) {
     const cdp = await this.ensureStarted({ signal })

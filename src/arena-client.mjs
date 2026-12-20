@@ -8,7 +8,7 @@ import {
   isCloudflareChallenge,
   redactSecrets,
 } from "./arena-auth.mjs"
-import { classifyUpstreamError, explainArenaError, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
+import { classifyUpstreamError, explainArenaError, explainCloudflareBlock, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
 import { buildToolPromptSection, createToolCallSplitter, normalizeTools } from "./tool-bridge.mjs"
 import { DEFAULT_BID_DODGE_TURNS, pickDirectBattleSafeSessionId, uuid7 } from "./uuid7.mjs"
 
@@ -326,6 +326,7 @@ export function createArenaClient({
     let retriedAuth = false
     let retriedRecaptcha = false
     let retriedPageReload = false
+    let retriedCloudflare = false
 
     while (true) {
       let resp
@@ -372,11 +373,19 @@ export function createArenaClient({
           continue
         }
         if (isCloudflareChallenge(resp.status, ct, text)) {
+          const mode = String(getTransportMode?.() || "auto").toLowerCase()
+          const chromium = mode !== "node" ? getChromiumTransport?.() : null
+          if (chromium && !retriedCloudflare && typeof chromium.recheckPage === "function") {
+            retriedCloudflare = true
+            const reloaded = await chromium.recheckPage({ signal }).catch(() => false)
+            if (reloaded) {
+              attempt = buildAttempt(true)
+              continue
+            }
+          }
           return {
             errorResponse: errorJsonResponse({
-              status: 403,
-              type: "authentication_error",
-              message: "Cloudflare challenge blocked arena.ai request. Ensure Chromium transport is enabled.",
+              ...explainCloudflareBlock({ status: resp.status, viaChromium: Boolean(chromium) }),
               protocol,
             }),
           }

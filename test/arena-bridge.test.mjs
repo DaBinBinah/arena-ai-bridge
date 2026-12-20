@@ -923,3 +923,60 @@ test("25. Provider stores a session arena.ai rotated, so a restart doesn't repla
   await r2.text()
   assert.equal(usedToken, newer, "the next request uses the rotated session, not the retired one")
 })
+
+test("26. Cloudflare challenges are re-checked once, then explained (not shown as quota or raw HTML)", async () => {
+  const cfPage = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body>cf</body></html>'
+  const okBody = 'a0:"hi"\nad:{"finishReason":"stop"}\n'
+  const make = (responses, { recheck = async () => true } = {}) => {
+    const calls = { fetch: 0, recheck: 0 }
+    const chromium = {
+      async mintRecaptchaV3Token() {
+        return "r"
+      },
+      async fetchWithAuth() {
+        const r = responses[Math.min(calls.fetch++, responses.length - 1)]
+        return new Response(r.body, { status: r.status, headers: { "content-type": r.ct } })
+      },
+      async recheckPage() {
+        calls.recheck++
+        return recheck()
+      },
+    }
+    const client = createArenaClient({
+      fetchImpl: async () => new Response("{}", { status: 404 }),
+      getChromiumTransport: () => chromium,
+      getTransportMode: () => "auto",
+    })
+    return { client, calls }
+  }
+  const auth = async () => ({ token: makeFakeSessionToken(), accountId: "a" })
+  const body = { model: "gpt-6.3-astra-medium", messages: [{ role: "user", content: "hi" }] }
+
+  // Challenge once, then the page re-check clears it: the retry succeeds.
+  const a = make([
+    { status: 429, ct: "text/html; charset=UTF-8", body: cfPage },
+    { status: 200, ct: "text/plain", body: okBody },
+  ])
+  const ra = await a.client.handleOpenAIChat(body, auth)
+  assert.equal(ra.status, 200)
+  assert.equal(a.calls.recheck, 1)
+  assert.match(JSON.stringify(await ra.json()), /hi/)
+
+  // Still challenged after the re-check: a plain explanation, no HTML, not "quota".
+  const b = make([{ status: 429, ct: "text/html", body: cfPage }])
+  const rb = await b.client.handleOpenAIChat(body, auth)
+  assert.equal(rb.status, 429)
+  const msg = (await rb.json()).error.message
+  assert.match(msg, /Cloudflare/)
+  assert.doesNotMatch(msg, /<html|DOCTYPE|额度用完，请稍等/)
+  assert.equal(b.calls.recheck, 1, "re-checked only once")
+
+  // A revoked session reads as "sign in again", not as an API failure.
+  const e = explainArenaError({ status: 401, type: "authentication_error", message: '{"message":"User not found"}' }, null)
+  assert.equal(e.status, 401)
+  assert.match(e.message, /重新登录/)
+  // HTML bodies are reduced to their title in any explained error.
+  const h = explainArenaError({ status: 429, type: "rate_limit_error", message: cfPage }, null)
+  assert.match(h.message, /Just a moment/)
+  assert.doesNotMatch(h.message, /<html/)
+})

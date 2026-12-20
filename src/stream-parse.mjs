@@ -289,3 +289,22 @@ export function explainCloudflareBlock({ status, viaChromium }) {
     message: `${zh} / ${en}`,
   }
 }
+
+/**
+ * arena.ai rejected the reCAPTCHA token ("recaptcha validation failed"). The plugin
+ * retries once with a fresh v3 token, then reloads the background arena.ai tab (to drop
+ * a stale signed-out/challenged page state) and retries once more. If that still fails,
+ * say what happened instead of returning raw JSON.
+ */
+export function explainRecaptchaBlock({ detail = "" } = {}) {
+  const zh =
+    "arena.ai 的 reCAPTCHA 人机校验未通过（recaptcha validation failed）。插件已自动换新 token 重试，并重新加载后台浏览器页面后再试，仍未通过。" +
+    "这不是模型、账号额度或 OpenAI 协议问题：通常是当前出口 IP（代理/机房节点）或后台无头浏览器被 Google 判定风险较高。" +
+    "请换一个干净的网络节点后重试，或先在浏览器里正常打开一次 arena.ai 再试。"
+  const en =
+    "arena.ai rejected the reCAPTCHA check (recaptcha validation failed). The plugin retried with a fresh token and then reloaded the background browser page before retrying, without success. " +
+    "This is not a model, quota or OpenAI-protocol failure: Google usually rates the current exit IP (proxy/datacenter node) or the background headless browser as risky. " +
+    "Retry from a cleaner network node, or open arena.ai in a normal browser once first."
+  const tail = detail ? ` [arena.ai: ${String(detail).slice(0, 300)}]` : ""
+  return { status: 403, type: "permission_error", message: `${zh} / ${en}${tail}` }
+}

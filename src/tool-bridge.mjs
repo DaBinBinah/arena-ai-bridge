@@ -32,7 +32,7 @@ export function normalizeTools(tools) {
   return tools.map(normalizeToolDef).filter(Boolean)
 }
 
-export function buildToolPromptSection(tools, toolChoice) {
+export function buildToolPromptSection(tools, toolChoice, { maxChars = 0 } = {}) {
   const list = normalizeTools(tools)
   if (list.length === 0) return ""
 
@@ -60,8 +60,9 @@ export function buildToolPromptSection(tools, toolChoice) {
   for (const t of list) {
     const desc = t.description ? ` — ${t.description.slice(0, 300)}` : ""
     const schemaJson = JSON.stringify(t.schema || {})
-    lines.push(`- ${t.name}${desc}`)
-    lines.push(`  schema: ${schemaJson}`)
+    const entry = [`- ${t.name}${desc}`, `  schema: ${schemaJson}`]
+    if (maxChars > 0 && [...lines, ...entry, "</client_tools>"].join("\n").length > maxChars) break
+    lines.push(...entry)
   }
   lines.push("</client_tools>")
   return lines.join("\n")

@@ -249,11 +249,85 @@ function trackChild(proc) {
   })
 }
 
-export function findChromiumBinary({ platform = process.platform, existsSync = fs.existsSync } = {}) {
-  const explicit = String(process.env.ARENA_CHROMIUM_BIN || "").trim()
+// Chromium-based browsers in preference order, as <vendor dirs...>/<exe> under a Windows
+// install root. Chrome installs per user (under %LOCALAPPDATA%) when the user isn't an admin.
+const WINDOWS_BROWSERS = [
+  ["Google", "Chrome", "Application", "chrome.exe"],
+  ["Microsoft", "Edge", "Application", "msedge.exe"],
+  ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+  ["Chromium", "Application", "chrome.exe"],
+]
+
+/** Every path worth checking for a Chromium-based browser on `platform`, in preference order. */
+export function browserCandidates({ platform = process.platform, env = process.env, homedir = os.homedir() } = {}) {
+  if (platform === "win32") {
+    const roots = [
+      env.LOCALAPPDATA,
+      env.ProgramFiles ?? env.PROGRAMFILES,
+      env["ProgramFiles(x86)"] ?? env["PROGRAMFILES(X86)"],
+      env.ProgramW6432,
+      "C:\\Program Files",
+      "C:\\Program Files (x86)",
+    ].filter(Boolean)
+    const uniqueRoots = [...new Set(roots.map((r) => String(r).replace(/[\\/]+$/, "")))]
+    const out = []
+    for (const parts of WINDOWS_BROWSERS) {
+      for (const root of uniqueRoots) out.push(path.win32.join(root, ...parts))
+    }
+    return [...new Set([...out, ...BROWSER_CANDIDATES.win32])]
+  }
+  if (platform === "darwin") {
+    const system = BROWSER_CANDIDATES.darwin
+    // Apps dragged into ~/Applications instead of /Applications
+    const user = homedir ? system.map((p) => path.posix.join(homedir, p)) : []
+    return [...system, ...user]
+  }
+  return [
+    ...(BROWSER_CANDIDATES[platform] || BROWSER_CANDIDATES.linux),
+    "/opt/google/chrome/chrome",
+    "/usr/bin/brave-browser",
+    "/opt/brave.com/brave/brave",
+  ]
+}
+
+/** Browser paths Windows registered under App Paths (covers installs on other drives). */
+export function windowsRegisteredBrowsers({ query } = {}) {
+  const run =
+    query ||
+    ((key) => {
+      try {
+        return execFileSync("reg", ["query", key, "/ve"], { encoding: "utf8", timeout: 5000, windowsHide: true })
+      } catch {
+        return ""
+      }
+    })
+  const found = []
+  for (const exe of ["chrome.exe", "msedge.exe", "brave.exe"]) {
+    for (const hive of ["HKCU", "HKLM"]) {
+      const out = run(`${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`)
+      const m = String(out || "").match(/REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m)
+      if (m) found.push(m[1].replace(/^"|"$/g, "").replace(/%([^%]+)%/g, (_, v) => process.env[v] ?? `%${v}%`))
+    }
+  }
+  return found
+}
+
+export function findChromiumBinary({
+  platform = process.platform,
+  existsSync = fs.existsSync,
+  env = process.env,
+  homedir = os.homedir(),
+  queryRegistry,
+} = {}) {
+  const explicit = String(env.ARENA_CHROMIUM_BIN || "").trim()
   if (explicit) return existsSync(explicit) ? explicit : null
-  for (const candidate of BROWSER_CANDIDATES[platform] || []) {
+  for (const candidate of browserCandidates({ platform, env, homedir })) {
     if (existsSync(candidate)) return candidate
+  }
+  if (platform === "win32") {
+    for (const candidate of windowsRegisteredBrowsers({ query: queryRegistry })) {
+      if (existsSync(candidate)) return candidate
+    }
   }
   return null
 }

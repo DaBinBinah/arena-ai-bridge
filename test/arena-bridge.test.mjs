@@ -19,8 +19,10 @@ import {
 import { createArenaClient } from "../src/arena-client.mjs"
 import {
   ArenaChromiumTransport,
+  browserCandidates,
   buildUserAgentOverride,
   clearArenaCookies,
+  findChromiumBinary,
   isOrphanPid,
   defaultChromiumProfileDir,
   defaultHeadlessProfileDir,
@@ -979,4 +981,29 @@ test("26. Cloudflare challenges are re-checked once, then explained (not shown a
   const h = explainArenaError({ status: 429, type: "rate_limit_error", message: cfPage }, null)
   assert.match(h.message, /Just a moment/)
   assert.doesNotMatch(h.message, /<html/)
+})
+
+test("27. Browsers are found on Windows wherever they are installed (per-user, other drives, registry)", () => {
+  const env = { LOCALAPPDATA: "C:\\Users\\zm\\AppData\\Local", ProgramFiles: "D:\\Program Files" }
+  const has = (paths) => (p) => paths.includes(p)
+  // Per-user Chrome (installed without admin rights) wins over Edge.
+  const perUser = "C:\\Users\\zm\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe"
+  const edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+  assert.equal(findChromiumBinary({ platform: "win32", env, existsSync: has([perUser, edge]), queryRegistry: () => "" }), perUser)
+  // Program Files on another drive comes from the environment.
+  const dDrive = "D:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"
+  assert.equal(findChromiumBinary({ platform: "win32", env, existsSync: has([dDrive]), queryRegistry: () => "" }), dDrive)
+  // Anywhere else: Windows' App Paths registry entry.
+  const custom = "E:\\Apps\\Chrome\\chrome.exe"
+  const reg = (key) =>
+    key.startsWith("HKCU") && key.endsWith("chrome.exe") ? `\r\n    (Default)    REG_SZ    ${custom}\r\n` : ""
+  assert.equal(findChromiumBinary({ platform: "win32", env, existsSync: has([custom]), queryRegistry: reg }), custom)
+  assert.equal(findChromiumBinary({ platform: "win32", env, existsSync: () => false, queryRegistry: () => "" }), null)
+  // ARENA_CHROMIUM_BIN still wins (e.g. Vivaldi).
+  const vivaldi = "C:\\Vivaldi\\vivaldi.exe"
+  assert.equal(findChromiumBinary({ platform: "win32", env: { ...env, ARENA_CHROMIUM_BIN: vivaldi }, existsSync: has([vivaldi, perUser]) }), vivaldi)
+  // macOS: apps in ~/Applications are found too.
+  const userApp = "/Users/zm/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  assert.ok(browserCandidates({ platform: "darwin", homedir: "/Users/zm" }).includes(userApp))
+  assert.equal(findChromiumBinary({ platform: "darwin", env: {}, homedir: "/Users/zm", existsSync: has([userApp]) }), userApp)
 })

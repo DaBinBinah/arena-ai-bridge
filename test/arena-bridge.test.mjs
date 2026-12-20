@@ -16,7 +16,7 @@ import {
   normalizeArenaAuthInput,
   redactSecrets,
 } from "../src/arena-auth.mjs"
-import { createArenaClient } from "../src/arena-client.mjs"
+import { buildFullPrompt, createArenaClient } from "../src/arena-client.mjs"
 import {
   ArenaChromiumTransport,
   browserCandidates,
@@ -29,6 +29,7 @@ import {
   findHeadlessChromiumPids,
   isTransientContextError,
   readDevToolsActivePort,
+  shouldCloseSharedTransportForLogin,
 } from "../src/chromium-fetch.mjs"
 import { createModelCatalog, normalizeModelId, parseModelCatalogSections, toMagpieModelsMap } from "../src/arena-models.mjs"
 import { createArenaProviderHooks, PROVIDER_ID } from "../src/provider.mjs"
@@ -1006,4 +1007,254 @@ test("27. Browsers are found on Windows wherever they are installed (per-user, o
   const userApp = "/Users/zm/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   assert.ok(browserCandidates({ platform: "darwin", homedir: "/Users/zm" }).includes(userApp))
   assert.equal(findChromiumBinary({ platform: "darwin", env: {}, homedir: "/Users/zm", existsSync: has([userApp]) }), userApp)
+})
+
+test("28. Rejected reCAPTCHA retries with a fresh v3 token, reloads the page, then retries again", async () => {
+  const bodies = []
+  const v3Calls = []
+  let reloads = 0
+  const chromium = {
+    async mintRecaptchaV3Token({ force } = {}) {
+      v3Calls.push(Boolean(force))
+      return force ? `v3-token-fresh-${v3Calls.length}` : "v3-token-first"
+    },
+    async recheckPage() {
+      reloads += 1
+      return true
+    },
+    async fetchWithAuth(url, init) {
+      bodies.push(JSON.parse(init.body))
+      if (bodies.length <= 2) {
+        return new Response('{"error":"recaptcha validation failed"}', {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return new Response('a0:"pong"\nad:{"finishReason":"stop"}\n', { status: 200 })
+    },
+  }
+  const client = createArenaClient({
+    fetchImpl: async () => new Response("{}", { status: 404 }),
+    modelCatalog: {
+      async resolveModel() {
+        return { id: "gpt-6.3-astra-medium", upstreamId: "gpt-6.3-astra-medium", modality: "chat" }
+      },
+    },
+    getChromiumTransport: () => chromium,
+    getTransportMode: () => "chromium",
+  })
+  const r = await client.handleOpenAIChat(
+    { model: "gpt-6.3-astra-medium", stream: false, messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+  )
+  assert.equal(r.status, 200)
+  assert.match(JSON.stringify(await r.json()), /pong/)
+  assert.equal(bodies.length, 3)
+  assert.equal(bodies[0].recaptchaV3Token, "v3-token-first")
+  assert.equal(bodies[1].recaptchaV3Token, "v3-token-fresh-2")
+  assert.equal(bodies[2].recaptchaV3Token, "v3-token-fresh-3")
+  assert.equal(reloads, 1, "the background page is reloaded once before the final retry")
+  assert.deepEqual(v3Calls, [false, true, true])
+})
+
+test("29. If reCAPTCHA still fails after the page reload, explain it instead of returning raw JSON", async () => {
+  const chromium = {
+    async mintRecaptchaV3Token() {
+      return "v3"
+    },
+    async recheckPage() {
+      return true
+    },
+    async fetchWithAuth() {
+      return new Response('{"error":"recaptcha validation failed"}', {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  }
+  const client = createArenaClient({
+    fetchImpl: async () => new Response("{}", { status: 404 }),
+    modelCatalog: {
+      async resolveModel() {
+        return { id: "gpt-6.3-astra-medium", upstreamId: "gpt-6.3-astra-medium", modality: "chat" }
+      },
+    },
+    getChromiumTransport: () => chromium,
+    getTransportMode: () => "chromium",
+  })
+  const r = await client.handleOpenAIChat(
+    { model: "gpt-6.3-astra-medium", stream: false, messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+  )
+  assert.equal(r.status, 403)
+  const msg = (await r.json()).error.message
+  assert.match(msg, /reCAPTCHA/)
+  assert.match(msg, /reload|重新加载/i)
+  assert.doesNotMatch(msg, /^\{"error":"recaptcha validation failed"\}$/)
+})
+
+test("30. A non-reCAPTCHA 403 is not retried as a reCAPTCHA failure", async () => {
+  let fetches = 0
+  const chromium = {
+    async mintRecaptchaV3Token() {
+      return "v3"
+    },
+    async fetchWithAuth() {
+      fetches += 1
+      return new Response('{"error":"forbidden"}', {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  }
+  const client = createArenaClient({
+    fetchImpl: async () => new Response("{}", { status: 404 }),
+    modelCatalog: {
+      async resolveModel() {
+        return { id: "gpt-6.3-astra-medium", upstreamId: "gpt-6.3-astra-medium", modality: "chat" }
+      },
+    },
+    getChromiumTransport: () => chromium,
+    getTransportMode: () => "chromium",
+  })
+  const r = await client.handleOpenAIChat(
+    { model: "gpt-6.3-astra-medium", stream: false, messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+  )
+  assert.equal(r.status, 403)
+  assert.equal(fetches, 1)
+})
+
+test("31. fetchWithAuth refreshes the background page once after auth cookies are written", async () => {
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  let reloads = 0
+  let first = true
+  t.syncAuthCookies = async () => {
+    if (first) {
+      first = false
+      t.authCookiesStale = true
+    }
+    return "tok"
+  }
+  t.recheckPage = async () => {
+    reloads += 1
+    return true
+  }
+  t.fetch = async () => new Response("ok", { status: 200 })
+  t.readJarAuthToken = async () => ""
+  const r = await t.fetchWithAuth("https://arena.example/x", {}, { token: "tok" })
+  assert.equal(r.status, 200)
+  assert.equal(reloads, 1)
+  assert.equal(t.authCookiesStale, false)
+  await t.fetchWithAuth("https://arena.example/x", {}, { token: "tok" })
+  assert.equal(reloads, 1, "no extra reload when the cookies did not change")
+})
+
+test("32. Browser login does not ask Magpie to open a second system-browser window", async () => {
+  const hooks = createArenaProviderHooks(
+    {},
+    { fetchImpl: async () => new Response("{}", { status: 404 }), getChromiumTransport: () => null },
+  )
+  const browserLogin = hooks.auth.methods.find((m) => m.type === "oauth" && m.authorize)
+  assert.ok(browserLogin, "browser login method exists")
+  const auth = await browserLogin.authorize()
+  assert.equal(auth.url, "", "the callback owns the only login window")
+  assert.equal(auth.method, "auto")
+  assert.equal(typeof auth.callback, "function")
+})
+
+test("33. Adding an account does not close the shared transport used by other accounts", () => {
+  assert.equal(shouldCloseSharedTransportForLogin(defaultChromiumProfileDir()), false)
+  assert.equal(shouldCloseSharedTransportForLogin(defaultHeadlessProfileDir()), true)
+})
+
+test("34. recheckPage drops stale Cloudflare cookies before reloading", async () => {
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  const sent = []
+  const cdp = {
+    send: async (method, params) => {
+      sent.push([method, params])
+      if (method === "Network.getCookies") {
+        return {
+          cookies: [
+            { name: "cf_clearance", domain: ".arena.example", path: "/" },
+            { name: "__cf_bm", domain: ".arena.example", path: "/" },
+            { name: "arena-auth-prod-v1.0", domain: ".arena.example", path: "/" },
+          ],
+        }
+      }
+      return {}
+    },
+  }
+  t.ensureStarted = async () => cdp
+  t._waitForPageReady = async () => true
+  const ok = await t.recheckPage({ signal: undefined })
+  assert.equal(ok, true)
+  const deleted = sent.filter(([m]) => m === "Network.deleteCookies").map(([, p]) => p.name)
+  assert.deepEqual(deleted, ["cf_clearance", "__cf_bm"])
+  assert.ok(sent.some(([m]) => m === "Page.navigate"))
+})
+
+test("35. Long system prompts are clipped before being sent to arena.ai", () => {
+  const big = "SYSTEM ".repeat(5000)
+  const prompt = buildFullPrompt({
+    systemText: big,
+    toolSection: "<client_tools>keep me</client_tools>",
+    messages: [{ role: "user", content: "hello" }],
+  })
+  assert.ok(prompt.includes("hello"))
+  assert.ok(prompt.includes("<client_tools>keep me</client_tools>"))
+  assert.ok(prompt.includes("prompt clipped"))
+  assert.ok(prompt.length < 20000)
+  assert.ok(!prompt.includes(big))
+})
+
+test("36. Full prompt stays under arena.ai's content limit with huge tool schemas and history", () => {
+  const prompt = buildFullPrompt({
+    systemText: "S".repeat(30000),
+    toolSection: "<client_tools>" + "T".repeat(200000) + "</client_tools>",
+    messages: [
+      { role: "user", content: "OLD".repeat(30000) },
+      { role: "user", content: "LATEST_USER_MESSAGE" },
+    ],
+  })
+  assert.ok(prompt.length <= 100000)
+  assert.ok(prompt.includes("LATEST_USER_MESSAGE"))
+  assert.ok(prompt.includes("prompt clipped"))
+  assert.ok(!prompt.includes("T".repeat(200000)))
+})
+
+test("37. A missing reCAPTCHA script triggers one page reload and one retry", async () => {
+  const t = new ArenaChromiumTransport({ origin: "https://arena.example", profileDir: os.tmpdir() })
+  let evaluates = 0
+  let reloads = 0
+  t._evaluate = async () => {
+    evaluates += 1
+    if (evaluates === 1) {
+      return { exceptionDetails: { text: "grecaptcha.enterprise not loaded on arena.ai page" } }
+    }
+    return { result: { value: "recaptcha-token" } }
+  }
+  t.recheckPage = async () => {
+    reloads += 1
+    return true
+  }
+  const token = await t.mintRecaptchaV3Token()
+  assert.equal(token, "recaptcha-token")
+  assert.equal(evaluates, 2)
+  assert.equal(reloads, 1)
+})
+
+test("38. Tool prompt drops tools before the budget instead of cutting the closing tag", async () => {
+  const { buildToolPromptSection } = await import("../src/tool-bridge.mjs")
+  const tools = Array.from({ length: 100 }, (_, i) => ({
+    type: "function",
+    function: { name: `tool_${i}`, description: "d".repeat(200), parameters: { type: "object", properties: { x: { type: "string" } } } },
+  }))
+  const section = buildToolPromptSection(tools, null, { maxChars: 3000 })
+  assert.ok(section.length <= 3000)
+  assert.ok(section.includes("<client_tools>"))
+  assert.ok(section.trimEnd().endsWith("</client_tools>"))
+  assert.ok(section.includes("tool_0"))
+  assert.ok(!section.includes("tool_99"))
 })

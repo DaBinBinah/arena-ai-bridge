@@ -43,6 +43,11 @@ const BROWSER_CANDIDATES = {
   ],
 }
 
+// arena.ai's reCAPTCHA Enterprise gives a low score to headless Chrome and asks for an
+// interactive v2 challenge, which the plugin cannot solve. A normal (non-headless) Chrome
+// window placed offscreen still gets a normal score while staying invisible to the user.
+export const OFFSCREEN_WINDOW_ARGS = ["--window-position=-32000,-32000", "--window-size=1,1"]
+
 const FORBIDDEN_HEADERS = new Set([
   "accept-charset",
   "accept-encoding",
@@ -574,6 +579,7 @@ export class ArenaChromiumTransport {
     pageReadyTimeoutMs = 45_000,
     startupTimeoutMs = 30_000,
     headless = true,
+    extraArgs = [],
   } = {}) {
     this.binaryPath = binaryPath || null
     this.profileDir = profileDir
@@ -584,6 +590,7 @@ export class ArenaChromiumTransport {
     this.pageReadyTimeoutMs = pageReadyTimeoutMs
     this.startupTimeoutMs = startupTimeoutMs
     this.headless = headless
+    this.extraArgs = Array.isArray(extraArgs) ? extraArgs : []
 
     // Main-frame execution context tracking (fed by Runtime.executionContext* events)
     this.mainFrameId = ""
@@ -605,6 +612,9 @@ export class ArenaChromiumTransport {
     this.recaptchaToken = ""
     this.recaptchaTokenAt = 0
     this.pendingRecaptcha = null
+    // Set when syncAuthCookies writes credentials: the already-open page may still hold
+    // the signed-out UI / old anonymous reCAPTCHA state, so refresh it once before fetching.
+    this.authCookiesStale = false
   }
 
   async ensureStarted({ signal } = {}) {
@@ -779,6 +789,7 @@ export class ArenaChromiumTransport {
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
+      ...this.extraArgs,
       "about:blank",
     ]
     if (process.platform === "linux" && process.getuid?.() === 0) {
@@ -996,6 +1007,18 @@ export class ArenaChromiumTransport {
     if (this.startedStreams.size > 0) return false
     this.recaptchaToken = ""
     this.recaptchaTokenAt = 0
+    // A stale cf_clearance captured at login time is re-sent by syncAuthCookies and can
+    // keep Cloudflare challenging this browser. Drop it before the page load so the
+    // challenge can be solved again and a fresh clearance can be issued.
+    const existing = await cdp.send("Network.getCookies", { urls: [this.origin] }).catch(() => ({ cookies: [] }))
+    for (const cookie of existing?.cookies || []) {
+      const name = String(cookie?.name || "")
+      if (name === "cf_clearance" || name === "__cf_bm" || name === "_cfuvid" || name.startsWith("cf_chl_")) {
+        await cdp
+          .send("Network.deleteCookies", { name, domain: cookie.domain, path: cookie.path || "/" })
+          .catch(() => {})
+      }
+    }
     await cdp.send("Page.navigate", { url: this.startUrl })
     await sleep(500)
     await this._waitForPageReady({ signal, timeoutMs })
@@ -1066,6 +1089,7 @@ export class ArenaChromiumTransport {
     }
 
     this.lastSyncedToken = cleanToken
+    this.authCookiesStale = true
     return cleanToken
   }
 
@@ -1086,6 +1110,22 @@ export class ArenaChromiumTransport {
   }
 
   /**
+   * Puts the account's cookies in the browser and, when they changed, reloads the
+   * arena.ai tab so it holds a signed-in page (and a fresh reCAPTCHA state) before a
+   * token is minted and a request is sent.
+   */
+  async ensureAuthPage(token, extraCookies = {}, { signal } = {}) {
+    const effective = await this.syncAuthCookies(token, extraCookies, { signal })
+    if (this.authCookiesStale) {
+      this.authCookiesStale = false
+      if (typeof this.recheckPage === "function") {
+        await this.recheckPage({ signal }).catch(() => false)
+      }
+    }
+    return effective
+  }
+
+  /**
    * `onTokenRotated(newToken)` is called when the account's session token changed in the
    * browser (arena.ai refreshed it), so the caller can store it in place of the old one.
    */
@@ -1095,7 +1135,7 @@ export class ArenaChromiumTransport {
     let response
     const release = await this._acquireAuthLock()
     try {
-      let effective = await this.syncAuthCookies(stored, extraCookies, { signal: init.signal })
+      let effective = await this.ensureAuthPage(stored, extraCookies, { signal: init.signal })
       response = await this.fetch(url, init)
       // Response headers are in, so any Set-Cookie refresh has landed in the jar; read it
       // while still holding the lock, before another account's cookies replace it.
@@ -1139,7 +1179,7 @@ export class ArenaChromiumTransport {
           const m = String(s.src || '').match(/render=([0-9A-Za-z_-]{10,120})/);
           if (m && m[1] && m[1] !== 'explicit') { key = m[1]; break; }
         }
-        const deadline = Date.now() + 25000;
+        const deadline = Date.now() + 60000;
         while (Date.now() < deadline) {
           const g = (window.grecaptcha && window.grecaptcha.enterprise) || window.grecaptcha;
           if (g && typeof g.execute === 'function') {
@@ -1154,22 +1194,33 @@ export class ArenaChromiumTransport {
         throw new Error('grecaptcha.enterprise not loaded on arena.ai page');
       })()`
 
-      const evalRes = await this._evaluate(
-        { expression: expr, awaitPromise: true, returnByValue: true },
-        { signal },
-      )
-      if (evalRes?.exceptionDetails) {
-        const detail =
-          evalRes.exceptionDetails.exception?.description ||
-          evalRes.exceptionDetails.text ||
-          "reCAPTCHA execution failed"
-        throw new Error(detail)
+      let lastError = null
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const evalRes = await this._evaluate(
+          { expression: expr, awaitPromise: true, returnByValue: true },
+          { signal },
+        )
+        if (evalRes?.exceptionDetails) {
+          const detail =
+            evalRes.exceptionDetails.exception?.description ||
+            evalRes.exceptionDetails.text ||
+            "reCAPTCHA execution failed"
+          lastError = new Error(detail)
+          // A page that is still reloading after a Cloudflare check can miss the
+          // reCAPTCHA script entirely. Reload once and try to mint again.
+          if (attempt === 0 && /grecaptcha\.enterprise not loaded/.test(detail)) {
+            await this.recheckPage({ signal }).catch(() => false)
+            continue
+          }
+          throw lastError
+        }
+        const token = String(evalRes?.result?.value || "").trim()
+        if (!token) throw new Error("Empty reCAPTCHA v3 token returned from arena.ai page")
+        this.recaptchaToken = token
+        this.recaptchaTokenAt = Date.now()
+        return token
       }
-      const token = String(evalRes?.result?.value || "").trim()
-      if (!token) throw new Error("Empty reCAPTCHA v3 token returned from arena.ai page")
-      this.recaptchaToken = token
-      this.recaptchaTokenAt = Date.now()
-      return token
+      throw lastError || new Error("reCAPTCHA execution failed")
     })().finally(() => {
       this.pendingRecaptcha = null
     })
@@ -1400,12 +1451,19 @@ export async function clearArenaCookies(cdp, origin = ARENA_ORIGIN) {
  * sign in to arena.ai via Google / GitHub / Email, then captures the complete chunked
  * `arena-auth-prod-v1` cookie and closes the window.
  */
+/** The login window has its own profile; closing the background transport would only
+ *  kill in-flight requests of other accounts when adding one more account. */
+export function shouldCloseSharedTransportForLogin(profileDir) {
+  return profileDir === defaultHeadlessProfileDir()
+}
+
 export async function interactiveBrowserLogin({
   binaryPath,
   profileDir = defaultChromiumProfileDir(),
   origin = ARENA_ORIGIN,
   timeoutMs = 5 * 60 * 1000,
   signal,
+  closeSharedTransport = closeSharedChromiumTransport,
 } = {}) {
   const bin = binaryPath || findChromiumBinary()
   if (!bin) {
@@ -1413,8 +1471,10 @@ export async function interactiveBrowserLogin({
       "No Chromium/Chrome/Edge/Brave binary found. Install Chrome or set ARENA_CHROMIUM_BIN.",
     )
   }
-  // Close any headless instance sharing this profile before opening a visible window
-  closeSharedChromiumTransport()
+  // Only close the shared transport when the caller deliberately points the login
+  // window at the transport profile. The normal login profile is separate, so adding a
+  // second account must not interrupt requests already running for the first one.
+  if (shouldCloseSharedTransportForLogin(profileDir)) closeSharedTransport()
   try {
     const orphans = findHeadlessChromiumPids(profileDir)
     if (orphans.length) await killPids(orphans)
@@ -1472,11 +1532,30 @@ export async function interactiveBrowserLogin({
     throw new Error("Timed out waiting for Arena browser sign-in.")
   } finally {
     cdp?.close()
+    // Close the dedicated login window through CDP instead of terminating the process.
+    // SIGTERM on Windows makes Chrome think it crashed, which leaves a "Restore pages?"
+    // bubble in this profile on the next login.
     if (proc.exitCode === null) {
+      let closed = false
       try {
-        proc.kill("SIGTERM")
+        const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()
+        if (version?.webSocketDebuggerUrl) {
+          const browser = new CdpSession(version.webSocketDebuggerUrl)
+          await browser.connect()
+          await browser.send("Browser.close")
+          browser.close()
+          closed = true
+        }
       } catch {
-        // ignore
+        // fall through to the process kill below
+      }
+      await new Promise((r) => setTimeout(r, 300))
+      if (!closed && proc.exitCode === null) {
+        try {
+          proc.kill("SIGTERM")
+        } catch {
+          // ignore
+        }
       }
     }
   }

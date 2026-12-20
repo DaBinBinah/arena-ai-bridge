@@ -14,6 +14,7 @@ import {
   chromiumAvailable,
   getSharedChromiumTransport,
   interactiveBrowserLogin,
+  OFFSCREEN_WINDOW_ARGS,
 } from "./chromium-fetch.mjs"
 
 export const PROVIDER_ID = "arena"
@@ -87,7 +88,10 @@ export function createArenaProviderHooks(input = {}, options = {}) {
   const browserLoginImpl = options.interactiveBrowserLogin || interactiveBrowserLogin
   const getChromium =
     options.getChromiumTransport ||
-    (() => (chromiumAvailable() ? getSharedChromiumTransport({ origin }) : null))
+    (() =>
+      chromiumAvailable()
+        ? getSharedChromiumTransport({ origin, headless: false, extraArgs: OFFSCREEN_WINDOW_ARGS })
+        : null)
 
   const authClient = options.authClient || createArenaAuthClient({ fetchImpl, origin })
   const modelCatalog = options.modelCatalog || createModelCatalog({ fetchImpl, origin })
@@ -339,7 +343,10 @@ export function createArenaProviderHooks(input = {}, options = {}) {
           label: "浏览器一键登录 Arena (推荐 · 支持 Google / GitHub / 邮箱)",
           async authorize() {
             return {
-              url: `${origin}/?mode=direct`,
+              // The callback opens the plugin's own dedicated login window. An empty url
+              // keeps Magpie from also opening arena.ai in the system browser, which used
+              // to produce two windows for one login click.
+              url: "",
               instructions:
                 "即将打开独立浏览器窗口进入 arena.ai，请完成登录（支持 Google / GitHub / 邮箱），登录成功后会自动保存会话并关闭窗口。",
               method: "auto",

@@ -19,6 +19,7 @@ import {
   chromiumAvailable,
   closeSharedChromiumTransport,
   getSharedChromiumTransport,
+  OFFSCREEN_WINDOW_ARGS,
   interactiveBrowserLogin,
 } from "../src/chromium-fetch.mjs"
 
@@ -293,7 +294,7 @@ async function runCli() {
   const arenaClient = createArenaClient({
     origin: ARENA_ORIGIN,
     modelCatalog,
-    getChromiumTransport: () => (chromiumAvailable() ? getSharedChromiumTransport({ origin: ARENA_ORIGIN }) : null),
+    getChromiumTransport: () => (chromiumAvailable() ? getSharedChromiumTransport({ origin: ARENA_ORIGIN, headless: false, extraArgs: OFFSCREEN_WINDOW_ARGS }) : null),
   })
 
   const resolveAuth = async ({ forceRefresh = false, signal } = {}) => {

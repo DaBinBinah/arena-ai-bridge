@@ -8,7 +8,7 @@ import {
   isCloudflareChallenge,
   redactSecrets,
 } from "./arena-auth.mjs"
-import { classifyUpstreamError, explainArenaError, explainCloudflareBlock, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
+import { classifyUpstreamError, explainArenaError, explainCloudflareBlock, explainRecaptchaBlock, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
 import { buildToolPromptSection, createToolCallSplitter, normalizeTools } from "./tool-bridge.mjs"
 import { DEFAULT_BID_DODGE_TURNS, pickDirectBattleSafeSessionId, uuid7 } from "./uuid7.mjs"
 
@@ -16,6 +16,30 @@ export const CREATE_EVALUATION_PATH = "/nextjs-api/stream/create-evaluation"
 export const POST_EVALUATION_PATH = "/nextjs-api/stream/post-to-evaluation"
 
 const MAX_SESSIONS = 128
+// arena.ai sits behind Cloudflare WAF rules that challenge long system prompts containing
+// pentest/attack payload examples, and its own API rejects very large user messages.
+// Keep the whole prompt below a safe budget; system/tool instructions are clipped first
+// and the most recent user text is kept from the tail.
+const MAX_TOTAL_CHARS = 100000
+const MAX_SYSTEM_CHARS = 12000
+const MAX_TOOL_CHARS = 30000
+
+function clipPrompt(text, max, { tail = false } = {}) {
+  const raw = String(text || "")
+  if (raw.length <= max) return raw
+  const marker = "\n[arena-ai-bridge: prompt clipped]"
+  const keep = Math.max(0, max - marker.length)
+  return tail ? `${marker}${raw.slice(raw.length - keep)}` : `${raw.slice(0, keep)}${marker}`
+}
+
+function clipToolSection(text, max) {
+  const raw = String(text || "").trim()
+  if (raw.length <= max) return raw
+  const marker = "\n[arena-ai-bridge: tool list clipped]"
+  const footer = "</client_tools>"
+  const keep = Math.max(0, max - marker.length - footer.length)
+  return `${raw.slice(0, keep)}${marker}${footer}`
+}
 
 function extractTextFromContent(content) {
   if (typeof content === "string") return content
@@ -68,26 +92,26 @@ function serializeOpenAIMessage(msg) {
   return parts.join("\n")
 }
 
-function buildFullPrompt({ systemText, messages, toolSection }) {
-  const chunks = []
-  const combinedSystem = [systemText, toolSection].filter(Boolean).join("\n\n").trim()
-  if (combinedSystem) {
-    chunks.push(`[System Instructions]\n${combinedSystem}`)
-  }
+export function buildFullPrompt({ systemText, messages, toolSection }) {
+  const systemBlock = [
+    clipPrompt(String(systemText || "").trim(), MAX_SYSTEM_CHARS),
+    clipToolSection(toolSection, MAX_TOOL_CHARS),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .trim()
 
   const nonSystem = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
-  if (nonSystem.length === 1 && nonSystem[0].role === "user") {
-    const body = serializeOpenAIMessage(nonSystem[0])
-    if (body) chunks.push(body)
-    return chunks.join("\n\n")
-  }
-
+  const chunks = []
   for (const m of nonSystem) {
     const label = m.role === "assistant" ? "Assistant" : m.role === "tool" ? "Tool Result" : "User"
     const body = serializeOpenAIMessage(m)
     if (body) chunks.push(`${label}: ${body}`)
   }
-  return chunks.join("\n\n")
+  const userBlock = clipPrompt(chunks.join("\n\n"), Math.max(1000, MAX_TOTAL_CHARS - systemBlock.length - 2), {
+    tail: true,
+  })
+  return systemBlock ? `${systemBlock}\n\n${userBlock}` : userBlock
 }
 
 function buildFollowUpPrompt(messages) {
@@ -100,7 +124,7 @@ function buildFollowUpPrompt(messages) {
     trailing.unshift(nonSystem[i])
   }
   if (trailing.length === 0) return serializeOpenAIMessage(nonSystem[nonSystem.length - 1])
-  return trailing.map(serializeOpenAIMessage).filter(Boolean).join("\n\n")
+  return clipPrompt(trailing.map(serializeOpenAIMessage).filter(Boolean).join("\n\n"), MAX_TOTAL_CHARS, { tail: true })
 }
 
 function errorJsonResponse({ status, type, message, protocol = "openai" }) {
@@ -175,6 +199,14 @@ export function createArenaClient({
     const chromium = mode !== "node" ? getChromiumTransport?.() : null
 
     if (chromium) {
+      // Make sure the background page is signed in with this account's cookies before
+      // minting the reCAPTCHA token: a page loaded before the cookies were written can
+      // keep a stale signed-out state that arena.ai rejects.
+      if (typeof chromium.ensureAuthPage === "function") {
+        await chromium
+          .ensureAuthPage(authState.token, authState.extraCookies || {}, { signal })
+          .catch(() => "")
+      }
       // reCAPTCHA doesn't depend on the account, so mint it before taking the per-account
       // cookie lock and keep the lock as short as possible.
       let recaptchaToken = authState.recaptchaToken || ""
@@ -267,7 +299,9 @@ export function createArenaClient({
 
     const toolBridgeOn = Boolean(getToolBridgeEnabled?.()) && Array.isArray(tools) && tools.length > 0
     const normalizedTools = toolBridgeOn ? normalizeTools(tools) : []
-    const toolSection = toolBridgeOn ? buildToolPromptSection(tools, toolChoice) : ""
+    const toolSection = toolBridgeOn
+      ? buildToolPromptSection(tools, toolChoice, { maxChars: MAX_TOOL_CHARS })
+      : ""
     const nonSystemMessages = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
 
     let authState = await resolveAuth({ forceRefresh: false, signal })
@@ -325,8 +359,33 @@ export function createArenaClient({
     let attempt = buildAttempt(false)
     let retriedAuth = false
     let retriedRecaptcha = false
+    let retriedRecaptchaPage = false
     let retriedPageReload = false
     let retriedCloudflare = false
+
+    // Recovery chain for a rejected reCAPTCHA: first retry with a fresh v3 token, then
+    // reload the background arena.ai tab (dropping any stale signed-out/challenged page
+    // state) and retry with a fresh token once more. Returns true when a retry was queued.
+    const recoverRecaptcha = async () => {
+      if (!retriedRecaptcha) {
+        retriedRecaptcha = true
+        attempt = buildAttempt(true)
+        return true
+      }
+      if (!retriedRecaptchaPage) {
+        retriedRecaptchaPage = true
+        const mode = String(getTransportMode?.() || "auto").toLowerCase()
+        const chromium = mode !== "node" ? getChromiumTransport?.() : null
+        if (chromium && typeof chromium.recheckPage === "function") {
+          const reloaded = await chromium.recheckPage({ signal }).catch(() => false)
+          if (reloaded) {
+            attempt = buildAttempt(true)
+            return true
+          }
+        }
+      }
+      return false
+    }
 
     while (true) {
       let resp
@@ -367,10 +426,14 @@ export function createArenaClient({
             continue
           }
         }
-        if (resp.status === 403 && !retriedRecaptcha && text.toLowerCase().includes("recaptcha")) {
-          retriedRecaptcha = true
-          attempt = buildAttempt(true)
-          continue
+        if (resp.status === 403 && text.toLowerCase().includes("recaptcha")) {
+          if (await recoverRecaptcha()) continue
+          return {
+            errorResponse: errorJsonResponse({
+              ...explainRecaptchaBlock({ detail: text }),
+              protocol,
+            }),
+          }
         }
         if (isCloudflareChallenge(resp.status, ct, text)) {
           const mode = String(getTransportMode?.() || "auto").toLowerCase()
@@ -379,6 +442,8 @@ export function createArenaClient({
             retriedCloudflare = true
             const reloaded = await chromium.recheckPage({ signal }).catch(() => false)
             if (reloaded) {
+              // Cloudflare needs a moment to settle the new clearance before the retry.
+              await new Promise((r) => setTimeout(r, 1200))
               attempt = buildAttempt(true)
               continue
             }
@@ -431,6 +496,15 @@ export function createArenaClient({
             authState = refreshed
             attempt = buildAttempt(true)
             continue
+          }
+        }
+        if (classified.status === 403 && String(classified.message || "").toLowerCase().includes("recaptcha")) {
+          if (await recoverRecaptcha()) continue
+          return {
+            errorResponse: errorJsonResponse({
+              ...explainRecaptchaBlock({ detail: classified.message }),
+              protocol,
+            }),
           }
         }
         return { errorResponse: errorJsonResponse({ ...explainArenaError(classified, model), protocol }) }

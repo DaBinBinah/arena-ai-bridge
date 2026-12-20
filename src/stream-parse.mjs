@@ -115,6 +115,16 @@ export function explainArenaError(classified, model) {
         ` / Arena sign-in expired: arena.ai revoked this account's session. Sign in to this account again in Arena Bridge. [arena.ai: ${detail}]`,
     }
   }
+  if (lower.includes("recaptcha")) {
+    return {
+      status: 403,
+      type: "permission_error",
+      message:
+        "arena.ai 的人机验证没通过：arena.ai 用的是无感的 reCAPTCHA v3，不会弹出验证框，也和登录无关，它只在后台给这台电脑/网络/账号打分，分数低就拒绝（插件已自动换新验证令牌重试过一次）。" +
+        "这不是插件或接口故障，常见原因是短时间内请求太多、或使用了代理 / 机场 / 数据中心 IP。请先停用几十分钟到几个小时，降低请求频率，或换个网络 / 关闭代理后再试；期间可以在普通浏览器里打开 arena.ai 正常聊几句。" +
+        ` / arena.ai's reCAPTCHA check failed. arena.ai uses invisible reCAPTCHA v3: no challenge is ever shown and this is unrelated to sign-in; it silently scores the device, network and account and rejects low scores (the plugin already retried once with a fresh token). This is not a plugin or API failure; it usually follows heavy use or a proxy / VPN / datacenter IP. Pause for a while (minutes to hours), send fewer requests, or switch networks, then retry. [arena.ai: ${detail}]`,
+    }
+  }
   if (classified.status === 429) {
     return {
       ...classified,

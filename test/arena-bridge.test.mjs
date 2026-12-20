@@ -714,6 +714,14 @@ test("20. arena.ai refusals are explained instead of looking like API errors", a
   const rl = explainArenaError({ status: 429, type: "rate_limit_error", message: '{"error":"prompt failed"}' }, {})
   assert.equal(rl.status, 429)
   assert.match(rl.message, /arena\.ai 限流/)
+  const captcha = explainArenaError(
+    { status: 403, type: "authentication_error", message: '{"error":"recaptcha validation failed"}' },
+    {},
+  )
+  assert.equal(captcha.status, 403)
+  assert.equal(captcha.type, "permission_error")
+  assert.match(captcha.message, /不会弹出验证框/)
+  assert.match(captcha.message, /\[arena\.ai: recaptcha validation failed\]/)
   const other = { status: 500, type: "api_error", message: "boom" }
   assert.equal(explainArenaError(other, {}), other)
 

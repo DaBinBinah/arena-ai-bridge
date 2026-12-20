@@ -714,6 +714,10 @@ test("20. arena.ai refusals are explained instead of looking like API errors", a
   const rl = explainArenaError({ status: 429, type: "rate_limit_error", message: '{"error":"prompt failed"}' }, {})
   assert.equal(rl.status, 429)
   assert.match(rl.message, /arena\.ai 限流/)
+  const daily = explainArenaError({ status: 429, type: "rate_limit_error", message: '{"error":"daily spend limit reached"}' }, {})
+  assert.equal(daily.status, 429)
+  assert.match(daily.message, /今日额度已用完/)
+  assert.doesNotMatch(daily.message, /限流/)
   const captcha = explainArenaError(
     { status: 403, type: "authentication_error", message: '{"error":"recaptcha validation failed"}' },
     {},
@@ -1014,4 +1018,41 @@ test("27. Browsers are found on Windows wherever they are installed (per-user, o
   const userApp = "/Users/zm/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   assert.ok(browserCandidates({ platform: "darwin", homedir: "/Users/zm" }).includes(userApp))
   assert.equal(findChromiumBinary({ platform: "darwin", env: {}, homedir: "/Users/zm", existsSync: has([userApp]) }), userApp)
+})
+
+test("28. Agent clients (Codex) get a tool reminder right where the model starts answering", async () => {
+  let sent = null
+  const client = createArenaClient({
+    origin: "https://arena.ai",
+    modelCatalog: null,
+    getChromiumTransport: () => null,
+    getTransportMode: () => "node",
+    fetchImpl: async (_url, init) => {
+      sent = JSON.parse(init.body)
+      return new Response('a0:"ok"\nad:{"finishReason":"stop"}\n', { status: 200 })
+    },
+  })
+  const tools = [{ type: "function", function: { name: "exec_command", description: "Run a command", parameters: { type: "object" } } }]
+  await client.handleOpenAIChat(
+    {
+      model: "gpt-6.3-astra-medium",
+      tools,
+      messages: [
+        { role: "system", content: `You are Codex, a coding agent.\n${"x".repeat(20000)}` },
+        { role: "user", content: "列出当前目录的文件" },
+      ],
+    },
+    async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+  )
+  const prompt = sent.userMessage.content
+  assert.match(prompt, /not as a web chat assistant/)
+  assert.ok(prompt.indexOf("列出当前目录的文件") < prompt.lastIndexOf("[Reminder]"))
+  assert.match(prompt.slice(-400), /<client_tool_call>.*available: exec_command/)
+
+  // No tools: no reminder
+  await client.handleOpenAIChat(
+    { model: "gpt-6.3-astra-medium", messages: [{ role: "user", content: "hi" }] },
+    async () => ({ token: makeFakeSessionToken(), accountId: "acc-1" }),
+  )
+  assert.doesNotMatch(sent.userMessage.content, /\[Reminder\]/)
 })

@@ -9,7 +9,7 @@ import {
   redactSecrets,
 } from "./arena-auth.mjs"
 import { classifyUpstreamError, explainArenaError, explainCloudflareBlock, iterateStreamLines, parseArenaStreamLine } from "./stream-parse.mjs"
-import { buildToolPromptSection, createToolCallSplitter, normalizeTools } from "./tool-bridge.mjs"
+import { buildToolPromptSection, buildToolReminder, createToolCallSplitter, normalizeTools } from "./tool-bridge.mjs"
 import { DEFAULT_BID_DODGE_TURNS, pickDirectBattleSafeSessionId, uuid7 } from "./uuid7.mjs"
 
 export const CREATE_EVALUATION_PATH = "/nextjs-api/stream/create-evaluation"
@@ -68,7 +68,12 @@ function serializeOpenAIMessage(msg) {
   return parts.join("\n")
 }
 
-function buildFullPrompt({ systemText, messages, toolSection }) {
+function buildFullPrompt({ systemText, messages, toolSection, toolReminder = "" }) {
+  const body = buildConversationPrompt({ systemText, messages, toolSection })
+  return toolReminder ? `${body}\n\n${toolReminder}` : body
+}
+
+function buildConversationPrompt({ systemText, messages, toolSection }) {
   const chunks = []
   const combinedSystem = [systemText, toolSection].filter(Boolean).join("\n\n").trim()
   if (combinedSystem) {
@@ -268,6 +273,7 @@ export function createArenaClient({
     const toolBridgeOn = Boolean(getToolBridgeEnabled?.()) && Array.isArray(tools) && tools.length > 0
     const normalizedTools = toolBridgeOn ? normalizeTools(tools) : []
     const toolSection = toolBridgeOn ? buildToolPromptSection(tools, toolChoice) : ""
+    const toolReminder = toolBridgeOn ? buildToolReminder(tools) : ""
     const nonSystemMessages = (messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer")
 
     let authState = await resolveAuth({ forceRefresh: false, signal })
@@ -304,7 +310,7 @@ export function createArenaClient({
 
       const prompt = useExisting
         ? buildFollowUpPrompt(nonSystemMessages)
-        : buildFullPrompt({ systemText, messages: nonSystemMessages, toolSection })
+        : buildFullPrompt({ systemText, messages: nonSystemMessages, toolSection, toolReminder })
 
       const payload = {
         id: convId,

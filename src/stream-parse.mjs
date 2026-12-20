@@ -125,6 +125,14 @@ export function explainArenaError(classified, model) {
         ` / arena.ai's reCAPTCHA check failed. arena.ai uses invisible reCAPTCHA v3: no challenge is ever shown and this is unrelated to sign-in; it silently scores the device, network and account and rejects low scores (the plugin already retried once with a fresh token). This is not a plugin or API failure; it usually follows heavy use or a proxy / VPN / datacenter IP. Pause for a while (minutes to hours), send fewer requests, or switch networks, then retry. [arena.ai: ${detail}]`,
     }
   }
+  if (classified.status === 429 && lower.includes("daily spend limit")) {
+    return {
+      ...classified,
+      message:
+        "arena.ai 今日额度已用完：这个 arena.ai 账号今天的免费使用额度花光了（按天计算，不是请求太快），等几分钟没用，要等 arena.ai 重置额度后才能继续用；急用可以在 Arena Bridge 里换另一个 arena.ai 账号。这不是插件或接口故障。" +
+        ` / arena.ai daily limit reached: this arena.ai account has used up today's allowance (a daily cap, not a burst limit). Waiting a few minutes won't help; retry after arena.ai resets it, or switch to another arena.ai account in Arena Bridge. [arena.ai: ${detail}]`,
+    }
+  }
   if (classified.status === 429) {
     return {
       ...classified,

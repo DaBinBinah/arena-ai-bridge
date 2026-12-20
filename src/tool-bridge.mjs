@@ -63,8 +63,29 @@ export function buildToolPromptSection(tools, toolChoice) {
     lines.push(`- ${t.name}${desc}`)
     lines.push(`  schema: ${schemaJson}`)
   }
+  lines.push(
+    "",
+    "You are running as an agent inside the user's client (for example Codex, Claude Code or OpenCode), not as a web chat assistant.",
+    "These tools really execute on the user's machine and their results come back to you in the next turn.",
+    "Whenever the task needs an action (run a command, read, search or edit files, update a plan…), call the matching tool instead of describing the steps or telling the user to do it themselves.",
+  )
   lines.push("</client_tools>")
   return lines.join("\n")
+}
+
+/**
+ * Short reminder placed after the conversation, right where the model starts answering.
+ * Agent clients such as Codex send very long system prompts; a single tool section buried
+ * at their end is easy to lose, and the model then answers like a chat bot.
+ */
+export function buildToolReminder(tools) {
+  const names = normalizeTools(tools).map((t) => t.name)
+  if (names.length === 0) return ""
+  return (
+    `[Reminder] To act, reply with one or more <client_tool_call>{"name":"…","arguments":{…}}</client_tool_call> blocks ` +
+    `(available: ${names.slice(0, 40).join(", ")}${names.length > 40 ? ", …" : ""}). ` +
+    "Do not just explain what you would do; once the task is done, answer normally without a tool call."
+  )
 }
 
 function parseCallPayload(rawBody, allowedNames) {
